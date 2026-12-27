@@ -184,6 +184,14 @@ void onMeshMessage(MeshPacket* packet, uint8_t* senderMac) {
 #ifdef USE_HOME_CHANNEL
 static bool isConnected() { return homeConnected(mesh, coordinatorMac); }
 
+// v2 messages for this node or for everyone. Commands are not accepted here: channel 1 is public.
+static void onMeshMessageV2(const MeshPacketV2* packet, const uint8_t* payload, size_t len, bool is112, const uint8_t*) {
+  if (packet->payloadType != UM_PAYLOAD_CHAT_TEXT && packet->payloadType != UM_PAYLOAD_EMERGENCY_TEXT) return;
+  int slot = mesh.findChannelSlotByHash(packet->channelHash);
+  Serial.printf("[MSG] %sch %s: %.*s\n", is112 ? "EMERGENCY " : "", slot >= 0 ? mesh.channelAt(slot).channelName : "?",
+                (int)len, (const char*)payload);
+}
+
 static bool connectToCoordinator() {
   meshChannel = homeConnect(mesh, coordinatorMac);
 #ifdef HAS_RGB_LED
@@ -255,6 +263,9 @@ void setup() {
 #endif
   mesh.begin(1);
   mesh.onReceive(onMeshMessage);
+#ifdef USE_HOME_CHANNEL
+  mesh.onReceiveV2(onMeshMessageV2);
+#endif
 
   if (connectToCoordinator()) {
     Serial.printf("  Channel     : %d\n", meshChannel);

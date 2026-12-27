@@ -55,6 +55,7 @@
 "td{padding:8px 6px;border-bottom:1px solid var(--row-border);color:var(--text);word-break:break-all}" \
 "#nodes-table td{word-break:normal;white-space:nowrap}" \
 "#log-table td{word-break:normal;white-space:nowrap}" \
+"#log-table td.payload{white-space:normal;overflow-wrap:anywhere;min-width:180px}" \
 "#wijk-table td{word-break:normal;white-space:nowrap}" \
 "tr:last-child td{border-bottom:none}" \
 "tr:nth-child(even) td{background:rgba(0,0,0,0.06)}" \

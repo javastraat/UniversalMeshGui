@@ -7,12 +7,9 @@
 #include <WiFi.h>
 #include <ArduinoJson.h>
 #include <Update.h>
+#include <esp_task_wdt.h>
 #include <freertos/semphr.h>
 
-#ifdef HAS_LORA
-extern void loraStandby();
-extern void loraResume();
-#endif
 
 #ifdef LILYGO_T_ETH_ELITE
 extern bool    isNtpSynced();
@@ -44,12 +41,13 @@ struct PacketLog {
   char          src[18];
   char          origSrc[18];
   uint8_t       appId;
-  char          payload[65];
+  char          payload[189];   // a whole v2 message is at most 188 bytes
   unsigned long ts;
   uint8_t       ver;        // protocol version: 1 or 2 (the fields below are v2 only)
   bool          emergency;  // channel 112
   char          channel[12];
   char          wijk[18];   // Wijk the packet came from, empty = this Wijk
+  char          dest[18];   // client a message we sent was meant for, empty = everyone
 };
 
 #ifdef BOARD_HAS_PSRAM
@@ -69,11 +67,12 @@ void logPacket(uint8_t type, uint8_t* senderMac, uint8_t* origSrcMac, uint8_t ap
   p.emergency  = false;
   p.channel[0] = '\0';
   p.wijk[0]    = '\0';
+  p.dest[0]    = '\0';
   snprintf(p.src, sizeof(p.src), "%02X:%02X:%02X:%02X:%02X:%02X",
            senderMac[0], senderMac[1], senderMac[2], senderMac[3], senderMac[4], senderMac[5]);
   snprintf(p.origSrc, sizeof(p.origSrc), "%02X:%02X:%02X:%02X:%02X:%02X",
            origSrcMac[0], origSrcMac[1], origSrcMac[2], origSrcMac[3], origSrcMac[4], origSrcMac[5]);
-  uint8_t len = payloadLen < 64 ? payloadLen : 64;
+  uint8_t len = payloadLen < sizeof(p.payload) - 1 ? payloadLen : sizeof(p.payload) - 1;
   memcpy(p.payload, payload, len);
   p.payload[len] = '\0';
   _logHead = (_logHead + 1) % LOG_SIZE;
@@ -81,7 +80,8 @@ void logPacket(uint8_t type, uint8_t* senderMac, uint8_t* origSrcMac, uint8_t ap
 }
 
 void logPacketV2(uint8_t payloadType, const uint8_t* senderMac, const uint8_t* origSrcMac, uint8_t appId,
-                 const uint8_t* payload, size_t payloadLen, const char* channel, const uint8_t* wijkMac, bool emergency) {
+                 const uint8_t* payload, size_t payloadLen, const char* channel, const uint8_t* wijkMac, bool emergency,
+                 const uint8_t* destMac) {
   PacketLog& p = _log[_logHead];   // logPacket() below fills this entry and moves the head
   uint8_t len = payloadLen < 200 ? (uint8_t)payloadLen : 200;
   if (payloadType == 0x02) {       // binary sensor data: show as hex
@@ -97,6 +97,8 @@ void logPacketV2(uint8_t payloadType, const uint8_t* senderMac, const uint8_t* o
   snprintf(p.channel, sizeof(p.channel), "%s", channel ? channel : "");
   if (wijkMac) snprintf(p.wijk, sizeof(p.wijk), "%02X:%02X:%02X:%02X:%02X:%02X",
                         wijkMac[0], wijkMac[1], wijkMac[2], wijkMac[3], wijkMac[4], wijkMac[5]);
+  if (destMac) snprintf(p.dest, sizeof(p.dest), "%02X:%02X:%02X:%02X:%02X:%02X",
+                        destMac[0], destMac[1], destMac[2], destMac[3], destMac[4], destMac[5]);
 }
 
 // --- OTA PSRAM buffer (filled during upload, flashed after TCP transfer is done) ---
@@ -215,13 +217,21 @@ R"rawliteral(
     </div>
     <div class="card">
       <h2>Send Message</h2>
+      <div class="row" id="msg-ch-row" style="display:none;margin-bottom:8px">
+        <span class="lbl">Channel</span>
+        <select id="msg-ch" class="sel" style="flex:1;min-width:0" onchange="msgChannelChanged()"></select>
+      </div>
+      <div class="row" id="msg-wijk-row" style="display:none;margin-bottom:8px">
+        <span class="lbl">Wijk</span>
+        <select id="msg-wijk" class="sel" style="flex:1;min-width:0" onchange="msgChannelChanged()"></select>
+      </div>
       <div class="row" style="margin-bottom:8px">
         <span class="lbl">To</span>
         <select id="msg-dest" class="sel" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis">
           <option value="FF:FF:FF:FF:FF:FF">Broadcast — FF:FF:FF:FF:FF:FF</option>
         </select>
       </div>
-      <div class="row" style="margin-bottom:8px">
+      <div class="row" id="msg-cmd-row" style="margin-bottom:8px">
         <span class="lbl">Cmd</span>
         <select id="msg-cmd" class="sel" style="flex:1;min-width:0" onchange="applyMsgCmd(this.value)">
           <option value="">— free input —</option>
@@ -237,6 +247,7 @@ R"rawliteral(
       <div class="action-buttons-vertical">
         <button id="msg-send-btn" onclick="sendMsg()" class="btn btn-primary">Send (App&nbsp;0x01)</button>
       </div>
+      <div id="msg-hint" class="muted" style="display:none;margin-top:6px;font-size:0.82em;text-align:center">Another Wijk can only read this if it has the same Home channel. Channel 1 is readable by everyone.</div>
       <div id="msg-status" style="margin-top:6px;font-size:0.85em;color:var(--sub);text-align:center"></div>
     </div>
     <div class="card" id="ota-card">
@@ -253,39 +264,6 @@ R"rawliteral(
         </div>
         <div id="ota-status" style="margin-top:6px;font-size:0.85em;color:var(--sub);text-align:center"></div>
       </div>
-    </div>
-    <div class="card" id="lora-card" style="display:none">
-      <h2>Send via LoRa</h2>
-      <div class="row" style="margin-bottom:8px">
-        <span class="lbl">TX Freq</span>
-        <select id="lora-freq" class="sel" style="flex:1;min-width:0">
-          <option value="868.0">868.0 MHz (EU)</option>
-          <option value="868.3">868.3 MHz (EU)</option>
-          <option value="868.8">868.8 MHz (EU)</option>
-          <option value="902.0">902.0 MHz (US)</option>
-          <option value="903.0">903.0 MHz (US)</option>
-          <option value="904.6">904.6 MHz (US)</option>
-          <option value="915.0">915.0 MHz (US/AU)</option>
-          <option value="920.0">920.0 MHz (AS)</option>
-          <option value="923.0">923.0 MHz (AS)</option>
-          <option value="928.0">928.0 MHz (AS)</option>
-          <option value="950.0">950.0 MHz</option>
-          <option value="960.0">960.0 MHz</option>
-          <option value="2400.0">2400.0 MHz (2.4G)</option>
-          <option value="2425.0">2425.0 MHz (2.4G)</option>
-          <option value="2450.0">2450.0 MHz (2.4G)</option>
-          <option value="2475.0">2475.0 MHz (2.4G)</option>
-          <option value="2483.5">2483.5 MHz (2.4G)</option>
-        </select>
-      </div>
-      <div class="row" style="margin-bottom:8px">
-        <span class="lbl">Text</span>
-        <input id="lora-text" class="sel" style="flex:1;min-width:0" placeholder="Hello LoRa..." maxlength="190" onkeydown="if(event.key==='Enter')sendLoRaMsg()">
-      </div>
-      <div class="action-buttons-vertical">
-        <button id="lora-send-btn" onclick="sendLoRaMsg()" class="btn btn-primary">Send via LoRa</button>
-      </div>
-      <div id="lora-status" style="margin-top:6px;font-size:0.85em;color:var(--sub);text-align:center"></div>
     </div>
   <div class="card" id="wijk-card" style="display:none;grid-column:1/-1">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
@@ -369,9 +347,72 @@ R"rawliteral(
         txt.style.opacity='0.65';
       }
     }
+    // Channel menu: only on coordinators that can send v2. '' = the v1 way, for commands and old nodes
+    let homeChannel_=null;
+    function msgChannel(){return document.getElementById('msg-ch').value;}
+    function initMsgChannels(home){
+      if(homeChannel_===home) return;
+      homeChannel_=home;
+      const sel=document.getElementById('msg-ch'), prev=sel.options.length?sel.value:null;
+      sel.innerHTML='';
+      const add=(v,t)=>{const o=document.createElement('option');o.value=v;o.textContent=t;sel.appendChild(o);};
+      if(home) add(home,home+' (Home channel, private)');
+      add('1','1 (public)'); add('112','112 (emergency)'); add('','v1: commands and old nodes');
+      if(prev!==null&&[...sel.options].some(o=>o.value===prev)) sel.value=prev;
+      document.getElementById('msg-ch-row').style.display='';
+      msgChannelChanged();
+    }
+    // Wijk menu: only while the LoRa link to other Wijks works. '' = this Wijk. Repeaters have nobody to read a message
+    const ALL_='FF:FF:FF:FF:FF:FF';
+    let wijkSig_='';
+    function msgWijk(){return ['','112'].includes(msgChannel())?'':document.getElementById('msg-wijk').value;}
+    function initMsgWijks(d){
+      const sel=document.getElementById('msg-wijk');
+      const list=d.lora&&d.lora.active?(d.wijks||[]).filter(w=>w.role!==3).map(w=>[w.mac,w.name||w.mac]).sort((a,b)=>a[1].localeCompare(b[1])):null;
+      const sig=JSON.stringify(list);
+      if(sig===wijkSig_||document.activeElement===sel) return;
+      wijkSig_=sig;
+      const prev=sel.value;
+      sel.innerHTML='';
+      const add=(v,t)=>{const o=document.createElement('option');o.value=v;o.textContent=t;sel.appendChild(o);};
+      add('','This Wijk');
+      if(list){ add(ALL_,'All Wijks'); list.forEach(w=>add(w[0],w[1])); }
+      if([...sel.options].some(o=>o.value===prev)) sel.value=prev;
+      msgChannelChanged();
+    }
+    function msgChannelChanged(){
+      const v1=!msgChannel();
+      document.getElementById('msg-wijk-row').style.display=!v1&&msgChannel()!=='112'&&document.getElementById('msg-wijk').options.length>1?'':'none';
+      document.getElementById('msg-hint').style.display=msgWijk()&&msgChannel()===homeChannel_?'':'none';
+      const cmd=document.getElementById('msg-cmd'), text=document.getElementById('msg-text');
+      document.getElementById('msg-cmd-row').style.display=v1?'':'none';
+      if(!v1&&cmd.value){ cmd.value=''; applyMsgCmd(''); }
+      text.maxLength=v1?64:188;
+      document.getElementById('msg-send-btn').innerHTML=v1?'Send (App&nbsp;0x01)':'Send';
+      rebuildDestSelect(lastNodes_);
+    }
+    async function sendChannelMsg(channel,text){
+      const dest=document.getElementById('msg-dest').value, wijk=msgWijk();
+      const btn=document.getElementById('msg-send-btn'), status=document.getElementById('msg-status');
+      const show=(t,ok)=>{status.style.color=ok?'#28a745':'#dc3545';status.textContent=t;setTimeout(()=>{status.textContent='';status.style.color='var(--sub)';},4000);};
+      if(new TextEncoder().encode(text).length>188){ show('Message too long',false); return; }
+      if(channel==='112'&&!confirm('Send this as an EMERGENCY message on channel 112?\n\n'+text)) return;
+      btn.disabled=true;
+      try{
+        const body={channel,text};
+        if(wijk) body.wijk=wijk;
+        if(channel!=='112'&&dest!=='FF:FF:FF:FF:FF:FF') body.client=dest;
+        const r=await fetch('/api/send',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+        const d=await r.json();
+        if(r.ok) document.getElementById('msg-text').value='';
+        show(r.ok?'Sent':(d.error||'Error'),r.ok);
+      }catch(e){ show('Failed',false); }
+      btn.disabled=false;
+    }
     async function sendMsg(){
       const text=document.getElementById('msg-text').value.trim();
       if(!text) return;
+      if(msgChannel()) return sendChannelMsg(msgChannel(),text);
       const dest=document.getElementById('msg-dest').value;
       let hex='';
       const bytes=Math.min(text.length,64);
@@ -389,27 +430,6 @@ R"rawliteral(
           const cmd=document.getElementById('msg-cmd');
           if(cmd.value===''){document.getElementById('msg-text').value='';}
         }
-      }catch(e){
-        status.style.color='#dc3545';
-        status.textContent='Failed';
-      }
-      btn.disabled=false;
-      setTimeout(()=>{status.textContent='';status.style.color='var(--sub)';},2500);
-    }
-    async function sendLoRaMsg(){
-      const text=document.getElementById('lora-text').value.trim();
-      if(!text) return;
-      const freq=parseFloat(document.getElementById('lora-freq').value);
-      const btn=document.getElementById('lora-send-btn');
-      const status=document.getElementById('lora-status');
-      btn.disabled=true; status.textContent='Sending\u2026';
-      try{
-        const r=await fetch('/api/lora/tx',{method:'POST',headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({payload:text,freq})});
-        const d=await r.json();
-        status.style.color=d.status==='queued'?'#28a745':'#dc3545';
-        status.textContent=d.status==='queued'?('Sent on '+d.freq+' MHz'):d.status||'Error';
-        if(d.status==='queued') document.getElementById('lora-text').value='';
       }catch(e){
         status.style.color='#dc3545';
         status.textContent='Failed';
@@ -443,7 +463,7 @@ R"rawliteral(
       if(!nodes||!nodes.length) return '';
       return nodes
         .filter(n=>n&&n.mac)
-        .map(n=>((n.mac||'').toUpperCase())+'|'+(n.name||''))
+        .map(n=>((n.mac||'').toUpperCase())+'|'+(n.name||'')+'|'+(n.proto||''))
         .sort()
         .join('||');
     }
@@ -452,8 +472,9 @@ R"rawliteral(
       const destSel=document.getElementById('msg-dest');
       if(!destSel) return;
       const prevDest=destSel.value;
-      destSel.innerHTML='<option value="FF:FF:FF:FF:FF:FF">Broadcast \u2014 FF:FF:FF:FF:FF:FF</option>';
-      if(nodes) nodes.filter(n=>n.mac.toUpperCase()!==coordMac_).forEach(n=>{
+      const ch=msgChannel();
+      destSel.innerHTML='<option value="FF:FF:FF:FF:FF:FF">'+(ch==='112'?'Everyone, all Wijks':msgWijk()===ALL_?'Everyone':msgWijk()?'Everyone in that Wijk':ch?'Everyone in this Wijk':'Broadcast \u2014 FF:FF:FF:FF:FF:FF')+'</option>';
+      if(nodes&&ch!=='112'&&!msgWijk()) nodes.filter(n=>n.mac.toUpperCase()!==coordMac_&&(!ch||n.proto===2)).forEach(n=>{
         const opt=document.createElement('option');
         opt.value=n.mac;
         opt.textContent=(n.name||n.mac)+(n.name?' \u2014 '+n.mac:'');
@@ -502,14 +523,7 @@ R"rawliteral(
         const dot='<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:'+(n.last_seen_seconds_ago<=120?'#3fb950':'#f85149')+';margin-right:6px;flex-shrink:0"></span>';
         const nameHtml=n.name?'<span style="color:#58a6ff;font-weight:bold">'+esc(n.name)+'</span>':n.mac;
         const macHtml=n.name?'<div style="font-size:0.82em;color:var(--muted);margin-top:1px">'+n.mac+'</div>':'';
-        let badgeHtml='';
-        if(n.transport==='lora_868'||n.transport==='lora_2400'){
-          const freq=n.transport==='lora_868'?'868 MHz':'2.4G';
-          const signal=n.rssi_dbm!==undefined?' &middot; '+n.rssi_dbm+'dBm '+n.snr_db+'dB':'';
-          badgeHtml='<div style="margin-top:3px"><span style="background:#1f4a6e;color:#58a6ff;border-radius:4px;padding:1px 6px;font-size:0.78em;white-space:nowrap">LoRa '+freq+signal+'</span></div>';
-        } else {
-          badgeHtml='<div style="margin-top:3px"><span style="background:#1a3a2a;color:#3fb950;border-radius:4px;padding:1px 6px;font-size:0.78em;white-space:nowrap">ESP-NOW'+(n.proto===2?' v2':'')+'</span></div>';
-        }
+        const badgeHtml='<div style="margin-top:3px"><span style="background:#1a3a2a;color:#3fb950;border-radius:4px;padding:1px 6px;font-size:0.78em;white-space:nowrap">'+(n.proto===2?'UM v2 &middot; ':_stCache.has_wijks?'UM v1 &middot; ':'')+'ESP-NOW</span></div>';
         nb.innerHTML+='<tr>'
           +'<td><div style="display:flex;align-items:flex-start">'+dot+'<div>'+nameHtml+macHtml+badgeHtml+'</div></div></td>'
           +'<td style="text-align:right;white-space:nowrap;vertical-align:top;padding-top:2px;font-size:0.9em">'+n.last_seen_seconds_ago+'s ago</td>'
@@ -525,7 +539,8 @@ R"rawliteral(
       if(d.mac&&d.name) wijkNames_[d.mac.toUpperCase()]=d.name;
       list.forEach(w=>{ if(w.name) wijkNames_[w.mac.toUpperCase()]=w.name; });
       document.getElementById('wijk-own').textContent='This Wijk: '+d.name+' \u00b7 '+d.clients+' client'+(d.clients===1?'':'s')+' \u00b7 cluster '+(d.cluster?'on':'off')
-        +' \u00b7 Home channel: '+(d.home||'not set')+' \u00b7 MQTT '+(d.mqtt?'connected':'not connected');
+        +' \u00b7 Home channel: '+(d.home||'not set')+' \u00b7 MQTT '+(d.mqtt?'connected':'not connected')
+        +(d.lora?' \u00b7 LoRa '+(d.lora.active?d.lora.mhz+' MHz, '+d.lora.rx+' received'+(d.lora.rssi?' (last '+d.lora.rssi+' dBm)':'')+', '+d.lora.tx+' sent, airtime '+d.lora.airtime_s+' of '+d.lora.budget_s+' s this hour':'not working'):'');
       document.getElementById('wijk-empty').style.display=list.length?'none':'';
       document.getElementById('wijk-table').style.display=list.length?'':'none';
       list.sort((a,b)=>a.hops-b.hops||(a.name||a.mac).localeCompare(b.name||b.mac));
@@ -543,7 +558,7 @@ R"rawliteral(
     }
     async function refreshWijks(){
       if(!_stCache.has_wijks) return;
-      try{ const d=await fetchJ('/api/wijks'); document.getElementById('wijk-card').style.display=''; renderWijks(d); }catch(e){}
+      try{ const d=await fetchJ('/api/wijks'); document.getElementById('wijk-card').style.display=''; renderWijks(d); if(d.send){ initMsgChannels(d.home); initMsgWijks(d); } }catch(e){}
     }
     async function discoverWijks(){
       const btn=document.getElementById('wijk-btn');
@@ -595,7 +610,7 @@ R"rawliteral(
         const wijkHtml=(isV2&&wijkKey&&wijkKey!==fromKey)?(' <span class="muted">@ '+esc(wijkNames_[wijkKey]||p.wijk)+'</span>'):'';
         const fromCell=esc(fromName)+wijkHtml+(relayed?(' <span class="muted">via '+esc(viaName)+'</span>'):'');
         const payloadCell=(
-          isV2 ? esc(p.payload) :
+          isV2 ? ((p.to?'<span class="muted">to '+esc(p.to===ALL_?'all Wijks':(nodeNames_[p.to]||wijkNames_[p.to]||p.to))+':</span> ':'')+esc(p.payload)) :
           p.appId===0x06 ? ('[announce] '+esc(p.payload)) :
           p.appId===0x05 ? ('[heartbeat] '+esc(nodeNames_[srcOrig]||nodeNames_[srcHop]||p.origSrc||p.src)) :
           ((p.type===0x12||p.type===0x13)&&(p.appId===0x00||p.appId===0xFF)) ?
@@ -608,7 +623,7 @@ R"rawliteral(
             +(isV2?' <span class="muted" style="font-size:0.82em">v2 ch '+esc(p.ch||'?')+'</span>':'')+'</td>'
           +'<td>'+fromCell+'</td>'
           +'<td>0x'+p.appId.toString(16).padStart(2,'0')+'</td>'
-          +'<td>'+payloadCell+'</td>'
+          +'<td class="payload">'+payloadCell+'</td>'
           +'<td>'+(p._time?p._time.toTimeString().slice(0,8):p.age_s+'s ago')+'</td>'
           +'</tr>';
       });
@@ -961,7 +976,6 @@ function fixCoord(){
           set('eth-mac',   st.eth_mac);
           set('eth-speed', st.eth_connected?st.eth_speed_mbps+'Mbps '+(st.eth_full_duplex?'Full':'Half')+'-Duplex':'-');
           document.getElementById('mesh-card').style.display='';
-          if(st.has_lora) document.getElementById('lora-card').style.display='';
           const sel=document.getElementById('mesh-ch-sel');
           if(sel&&st.mesh_channel&&!meshChDirty) sel.value=st.mesh_channel;
         }
@@ -1136,6 +1150,7 @@ String getLogJson() {
     if (p.ver == 2) {
       json += ",\"v\":2,\"ch\":\""; appendJsonEscaped(json, p.channel);
       json += "\",\"wijk\":\"";     json += p.wijk; json += "\"";
+      if (p.dest[0]) { json += ",\"to\":\""; json += p.dest; json += "\""; }
       if (p.emergency) json += ",\"em\":true";
     }
     json += "}";
@@ -1266,17 +1281,21 @@ void initWebDashboard(AsyncWebServer& server) {
         String err = _otaBuffer ? "incomplete upload" : "buffer alloc failed";
         addSerialLog(("[OTA] Aborted: " + err).c_str());
         if (_otaBuffer) { free(_otaBuffer); _otaBuffer = nullptr; }
-#ifdef HAS_LORA
-        loraResume();
-#endif
         request->send(500, "application/json", "{\"status\":\"error\",\"error\":\"" + err + "\"}");
         return;
       }
       // Flash write happens here — TCP transfer is fully done, no interference
       Serial.printf("[OTA] Flashing %u bytes from PSRAM...\n", _otaBufUsed);
-      bool ok = Update.begin(_otaBufUsed, U_FLASH)
-             && (Update.write(_otaBuffer, _otaBufUsed) == _otaBufUsed)
-             && Update.end(true);
+      // This runs in the web server's task: its watchdog resets the board after 5 seconds, and writing takes longer.
+      // So write in blocks and feed the watchdog after each one.
+      bool ok = Update.begin(_otaBufUsed, U_FLASH);
+      for (size_t done = 0; ok && done < _otaBufUsed; ) {
+        size_t block = min(_otaBufUsed - done, (size_t)65536);
+        ok = Update.write(_otaBuffer + done, block) == block;
+        done += block;
+        esp_task_wdt_reset();
+      }
+      ok = ok && Update.end(true);
       free(_otaBuffer); _otaBuffer = nullptr;
       if (ok) {
         addSerialLog("[OTA] Flash complete — rebooting");
@@ -1286,9 +1305,6 @@ void initWebDashboard(AsyncWebServer& server) {
       } else {
         String err = Update.errorString();
         addSerialLog(("[OTA] Flash error: " + err).c_str());
-#ifdef HAS_LORA
-        loraResume();
-#endif
         request->send(500, "application/json", "{\"status\":\"error\",\"error\":\"" + err + "\"}");
       }
     },
@@ -1307,9 +1323,6 @@ void initWebDashboard(AsyncWebServer& server) {
         _otaBufOk = true;
         Serial.printf("[OTA] Buffering %u bytes in PSRAM\n", total);
         addSerialLog("[OTA] Firmware upload started — buffering in PSRAM");
-#ifdef HAS_LORA
-        loraStandby();
-#endif
       }
       if (_otaBufOk && _otaBuffer) {
         memcpy(_otaBuffer + index, data, len);

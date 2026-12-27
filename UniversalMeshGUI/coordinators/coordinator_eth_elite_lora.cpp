@@ -13,8 +13,8 @@
 #ifndef MESH_NETWORK
   #define MESH_NETWORK "mesh"
 #endif
-#ifndef LORA_IDENT
-  #define LORA_IDENT "PD2EMC"
+#ifndef UM_PLUGIN_LORA_EX
+  #error "This coordinator uses the UniversalMesh LoRa link: build it with -D UM_PLUGIN_LORA_EX (see coordinators.ini)"
 #endif
 
 #include <ETH.h>
@@ -26,23 +26,10 @@ extern void loopETH();
 extern bool   isEthConnected();
 extern bool   isEthLinkUp();
 extern bool   isOtaInProgress();
-extern void   setOtaBeginCallback(void(*cb)());
-extern void   setOtaEndCallback(void(*cb)());
 extern String getEthSubnet();
 extern String getEthDNS();
 extern bool   isNtpSynced();
 extern String getNtpTimeStr();
-
-// --- LoRa bridge (lora.cpp) — compiled in only when -D HAS_LORA is set ---
-#ifdef HAS_LORA
-extern void setupLoRa();
-extern void loopLoRa();
-extern void loraStandby();
-extern void loraResume();
-extern bool loraSendPacket(MeshPacket* pkt, float freqMHz = 0.0f);
-extern bool loraBridgePacket(MeshPacket* pkt);
-extern void loraOnReceive(MeshReceiveCallback cb);
-#endif
 
 // --- MQTT client ---
 static WiFiClient    _mqttNetClient;
@@ -55,54 +42,8 @@ static volatile bool _mqttUp = false;                       // copy for the web 
 static unsigned long _mqttLastCoordPub = 0;
 constexpr unsigned long MQTT_COORD_PUB_MS = 60000;
 
-#ifdef HAS_LORA
-// MQTT topic HA publishes to in order to trigger a LoRa TX:
-//   mesh/universalmesh/lora/tx
-// Payload: plain text  OR  JSON {"payload":"...","dest":"FF:FF:FF:FF:FF:FF","appId":1}
+// Home Assistant can publish here to send a message, see onMqttMessage()
 #define MQTT_LORA_TX_TOPIC MESH_NETWORK "/" MESH_HOSTNAME "/lora/tx"
-static void mqttLoRaTxCallback(const char* topic, byte* payload, unsigned int length) {
-  if (length == 0 || length > 190) return;
-
-  char buf[191];
-  memcpy(buf, payload, length);
-  buf[length] = '\0';
-
-  MeshPacket pkt = {};
-  pkt.type   = MESH_TYPE_DATA;
-  pkt.ttl    = 3;
-  pkt.msgId  = (uint32_t)(millis() ^ (esp_random() & 0xFFFF));
-  memset(pkt.destMac, 0xFF, 6);            // broadcast by default
-  esp_wifi_get_mac(WIFI_IF_STA, pkt.srcMac);
-  pkt.appId  = 0x01;
-
-  // Try JSON first: {"payload":"...","dest":"AA:BB:CC:DD:EE:FF","appId":1}
-  JsonDocument doc;
-  if (deserializeJson(doc, buf) == DeserializationError::Ok && doc["payload"].is<const char*>()) {
-    const char* text = doc["payload"] | "";
-    pkt.payloadLen = (uint8_t)strnlen(text, 190);
-    memcpy(pkt.payload, text, pkt.payloadLen);
-    pkt.appId = doc["appId"] | 0x01;
-    const char* destStr = doc["dest"] | "";
-    if (strlen(destStr) == 17) {
-      int t[6];
-      if (sscanf(destStr, "%x:%x:%x:%x:%x:%x", &t[0],&t[1],&t[2],&t[3],&t[4],&t[5]) == 6)
-        for (int i = 0; i < 6; i++) pkt.destMac[i] = (uint8_t)t[i];
-    }
-  } else {
-    // Plain text payload
-    pkt.payloadLen = (uint8_t)length;
-    memcpy(pkt.payload, buf, pkt.payloadLen);
-  }
-
-  bool ok = loraSendPacket(&pkt);
-  Serial.printf("[MQTT→LoRa] %s — payload='%.*s' queued=%s\n",
-                topic, pkt.payloadLen, (char*)pkt.payload, ok ? "yes" : "queue_full");
-  char logMsg[80];
-  snprintf(logMsg, sizeof(logMsg), "[MQTT→LoRa] '%.*s' %s",
-           pkt.payloadLen, (char*)pkt.payload, ok ? "queued" : "queue_full");
-  addSerialLog(logMsg);
-}
-#endif
 
 // Publish queue — enqueued from ESP-NOW callback task, drained in loop()
 #define MQTT_QUEUE_SIZE 8
@@ -141,128 +82,14 @@ void setMeshChannel(uint8_t ch) {
   Serial.printf("[MESH] Channel changed to %d\n", ch);
 }
 
-// --- LoRa welcome queue — ident (RIC 8) + time (RIC 224) sent 10s after a node announces via LoRa ---
-#ifdef HAS_LORA
-#define LORA_WELCOME_QUEUE_SIZE 4
-struct LoRaWelcome {
-  uint8_t       mac[6];
-  char          name[32];
-  unsigned long triggerAt;
-  bool          pending;
-  bool          ric8Sent;   // RIC 8 ident already sent; still waiting to send RIC 224
-};
-static LoRaWelcome _welcomeQueue[LORA_WELCOME_QUEUE_SIZE];
-
-static void scheduleLoRaWelcome(const uint8_t* mac, const char* name) {
-  // Skip if this MAC is already queued
-  for (int i = 0; i < LORA_WELCOME_QUEUE_SIZE; i++) {
-    if (_welcomeQueue[i].pending && memcmp(_welcomeQueue[i].mac, mac, 6) == 0) return;
-  }
-  for (int i = 0; i < LORA_WELCOME_QUEUE_SIZE; i++) {
-    if (!_welcomeQueue[i].pending) {
-      memcpy(_welcomeQueue[i].mac, mac, 6);
-      strncpy(_welcomeQueue[i].name, name ? name : "", sizeof(_welcomeQueue[i].name) - 1);
-      _welcomeQueue[i].name[sizeof(_welcomeQueue[i].name) - 1] = '\0';
-      _welcomeQueue[i].triggerAt = millis() + 5000UL;
-      _welcomeQueue[i].pending   = true;
-      _welcomeQueue[i].ric8Sent  = false;
-      char schedMsg[80];
-      snprintf(schedMsg, sizeof(schedMsg), "[LORA] Welcome scheduled for %02X:%02X:%02X:%02X:%02X:%02X in 5s",
-               mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-      Serial.println(schedMsg);
-      addSerialLog(schedMsg);
-      return;
-    }
-  }
-  Serial.println("[LORA] Welcome queue full — skipping");
-  addSerialLog("[LORA] Welcome queue full — skipping");
-}
-
-static void drainLoRaWelcomes() {
-  unsigned long now = millis();
-  for (int i = 0; i < LORA_WELCOME_QUEUE_SIZE; i++) {
-    if (!_welcomeQueue[i].pending || now < _welcomeQueue[i].triggerAt) continue;
-
-    // Node name for the log line (not sent in RIC 8 — that always carries LORA_IDENT)
-    char identStr[32];
-    if (_welcomeQueue[i].name[0]) {
-      strncpy(identStr, _welcomeQueue[i].name, sizeof(identStr) - 1);
-      identStr[sizeof(identStr) - 1] = '\0';
-    } else {
-      snprintf(identStr, sizeof(identStr), "%02X%02X%02X%02X%02X%02X",
-               _welcomeQueue[i].mac[0], _welcomeQueue[i].mac[1], _welcomeQueue[i].mac[2],
-               _welcomeQueue[i].mac[3], _welcomeQueue[i].mac[4], _welcomeQueue[i].mac[5]);
-    }
-
-    char logMsg[128];
-
-    // RIC 8 — send once on first drain
-    if (!_welcomeQueue[i].ric8Sent) {
-      char identJson[80];
-      snprintf(identJson, sizeof(identJson), "{\"ric\":8,\"func\":3,\"msg\":\"%s\"}", LORA_IDENT);
-      MeshPacket identPkt = {};
-      identPkt.type       = MESH_TYPE_DATA;
-      identPkt.ttl        = 3;
-      identPkt.msgId      = (uint32_t)(millis() ^ (esp_random() & 0xFFFF));
-      memcpy(identPkt.destMac, _welcomeQueue[i].mac, 6);
-      esp_wifi_get_mac(WIFI_IF_STA, identPkt.srcMac);
-      identPkt.appId      = 0x01;
-      identPkt.payloadLen = (uint8_t)strlen(identJson);
-      memcpy(identPkt.payload, identJson, identPkt.payloadLen);
-      loraSendPacket(&identPkt);
-      _welcomeQueue[i].ric8Sent  = true;
-      _welcomeQueue[i].triggerAt = now + 5000UL;  // RIC 224 follows in 5s
-      snprintf(logMsg, sizeof(logMsg), "[LORA] '%s': RIC8 sent, RIC224 in 5s", identStr);
-      Serial.println(logMsg);
-      addSerialLog(logMsg);
-      continue;  // enforce the 5s gap — don't fall through to RIC 224 this iteration
-    }
-
-    // RIC 224 — retry every 30s until NTP is ready
-    if (isNtpSynced()) {
-      struct tm t;
-      getLocalTime(&t);
-      char timeSuffix[14];
-      strftime(timeSuffix, sizeof(timeSuffix), "%y%m%d%H%M%S", &t);
-      char timeJson[80];
-      snprintf(timeJson, sizeof(timeJson), "{\"ric\":224,\"func\":3,\"msg\":\"YYYYMMDDHHMMSS%s\"}", timeSuffix);
-      MeshPacket timePkt = {};
-      timePkt.type        = MESH_TYPE_DATA;
-      timePkt.ttl         = 3;
-      timePkt.msgId       = (uint32_t)(millis() ^ (esp_random() & 0xFFFF));
-      memcpy(timePkt.destMac, _welcomeQueue[i].mac, 6);
-      esp_wifi_get_mac(WIFI_IF_STA, timePkt.srcMac);
-      timePkt.appId       = 0x01;
-      timePkt.payloadLen  = (uint8_t)strlen(timeJson);
-      memcpy(timePkt.payload, timeJson, timePkt.payloadLen);
-      loraSendPacket(&timePkt);
-      _welcomeQueue[i].pending = false;  // done
-      snprintf(logMsg, sizeof(logMsg), "[LORA] Welcomed '%s': RIC8+RIC224 sent", identStr);
-    } else {
-      // Keep entry alive; retry RIC 224 in 30s
-      _welcomeQueue[i].triggerAt = now + 30000UL;
-      snprintf(logMsg, sizeof(logMsg), "[LORA] '%s': RIC8 sent, RIC224 retry in 30s (NTP not synced)", identStr);
-    }
-
-    Serial.println(logMsg);
-    addSerialLog(logMsg);
-  }
-}
-#endif  // HAS_LORA
-
 // --- ROUTING TABLE ---
 #define MAX_NODES 20
-
-enum Transport : uint8_t { TRANSPORT_ESPNOW, TRANSPORT_LORA_868, TRANSPORT_LORA_2400 };
 
 struct KnownNode {
   uint8_t       mac[6];
   unsigned long lastSeen;
   bool          active;
   char          name[32];
-  Transport     transport;   // which radio this node was last heard on
-  float         loraRssi;    // last LoRa RSSI in dBm (0 for ESP-NOW nodes)
-  float         loraSNR;     // last LoRa SNR in dB   (0 for ESP-NOW nodes)
   bool          v2;          // node speaks protocol v2
 };
 KnownNode meshNodes[MAX_NODES];
@@ -272,7 +99,6 @@ void updateNodeTable(uint8_t* mac) {
   for (int i = 0; i < MAX_NODES; i++) {
     if (meshNodes[i].active && memcmp(meshNodes[i].mac, mac, 6) == 0) {
       meshNodes[i].lastSeen  = millis();
-      meshNodes[i].transport = TRANSPORT_ESPNOW;
       return;
     }
   }
@@ -281,9 +107,6 @@ void updateNodeTable(uint8_t* mac) {
       memcpy(meshNodes[i].mac, mac, 6);
       meshNodes[i].lastSeen  = millis();
       meshNodes[i].active    = true;
-      meshNodes[i].transport = TRANSPORT_ESPNOW;
-      meshNodes[i].loraRssi  = 0.0f;
-      meshNodes[i].loraSNR   = 0.0f;
       char discMsg[80];
       snprintf(discMsg, sizeof(discMsg), "[ROUTING] New node (ESP-NOW): %02X:%02X:%02X:%02X:%02X:%02X",
                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
@@ -293,42 +116,6 @@ void updateNodeTable(uint8_t* mac) {
     }
   }
 }
-
-// Called from lora.cpp after a packet arrives — updates transport + signal stats.
-// Must be called from loop() context (not ISR); lora.cpp guarantees this.
-void updateNodeLoRa(uint8_t* mac, float rssi, float snr) {
-  lockMeshData();
-  for (int i = 0; i < MAX_NODES; i++) {
-    if (meshNodes[i].active && memcmp(meshNodes[i].mac, mac, 6) == 0) {
-      meshNodes[i].transport = TRANSPORT_LORA_868;
-      meshNodes[i].loraRssi  = rssi;
-      meshNodes[i].loraSNR   = snr;
-      meshNodes[i].lastSeen  = millis();
-      unlockMeshData();
-      return;
-    }
-  }
-  // Node not yet in table — add it as a LoRa node
-  for (int i = 0; i < MAX_NODES; i++) {
-    if (!meshNodes[i].active) {
-      memcpy(meshNodes[i].mac, mac, 6);
-      meshNodes[i].lastSeen  = millis();
-      meshNodes[i].active    = true;
-      meshNodes[i].transport = TRANSPORT_LORA_868;
-      meshNodes[i].loraRssi  = rssi;
-      meshNodes[i].loraSNR   = snr;
-      meshNodes[i].name[0]   = '\0';
-      char discMsg[80];
-      snprintf(discMsg, sizeof(discMsg), "[ROUTING] New node (LoRa): %02X:%02X:%02X:%02X:%02X:%02X",
-               mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-      Serial.println(discMsg);
-      addSerialLog(discMsg);
-      break;
-    }
-  }
-  unlockMeshData();
-}
-
 
 // Called from onMeshMessage (ESP-NOW task) — no network I/O, just a memcpy into the queue.
 // Must be called with _dataMutex held so meshNodes[] is safe to read.
@@ -458,10 +245,8 @@ static void mqttConnect() {
     _mqttRetryMs = MQTT_RECONNECT_MS;
     _mqtt.publish(availabilityTopic, "online", true);
     mqttPublishCoordinatorData(true);
-#ifdef HAS_LORA
     _mqtt.subscribe(MQTT_LORA_TX_TOPIC);
     Serial.printf("[MQTT] Subscribed to %s\n", MQTT_LORA_TX_TOPIC);
-#endif
   } else {
     // Each attempt holds up loop(), so try less often while the broker stays away
     _mqttLastAttempt = millis();
@@ -473,12 +258,10 @@ static void mqttConnect() {
 AsyncWebServer server(80);
 UniversalMesh mesh;
 
-// --- RECEIVE CALLBACK (shared logic) ---
-// fromLora=true  → packet arrived via LoRa,  do NOT re-forward to LoRa (loop prevention)
-// fromLora=false → packet arrived via ESP-NOW, forward a copy to LoRa so pager sees it
-static void handleIncomingPacket(MeshPacket* packet, uint8_t* senderMac, bool fromLora) {
+// Called by the mesh library for v1 packets. These stay on ESP-NOW: only v2 packets go over LoRa.
+void onMeshMessage(MeshPacket* packet, uint8_t* senderMac) {
   lockMeshData();
-  if (!fromLora) updateNodeTable(packet->srcMac);
+  updateNodeTable(packet->srcMac);
   logPacket(packet->type, senderMac, packet->srcMac, packet->appId, packet->payload, packet->payloadLen);
 
   // 0x06 announce payload is the plain node name — store it in the routing table
@@ -498,8 +281,7 @@ static void handleIncomingPacket(MeshPacket* packet, uint8_t* senderMac, bool fr
   uint8_t len = packet->payloadLen < 200 ? packet->payloadLen : 200;
   memcpy(payloadStr, packet->payload, len);
   char logMsg[256];
-  snprintf(logMsg, sizeof(logMsg), "[%s RX] type=0x%02X src=%02X:%02X:%02X:%02X:%02X:%02X appId=0x%02X payload=%s",
-           fromLora ? "LORA" : "ESPNOW",
+  snprintf(logMsg, sizeof(logMsg), "[ESPNOW RX] type=0x%02X src=%02X:%02X:%02X:%02X:%02X:%02X appId=0x%02X payload=%s",
            packet->type,
            senderMac[0], senderMac[1], senderMac[2],
            senderMac[3], senderMac[4], senderMac[5],
@@ -510,43 +292,21 @@ static void handleIncomingPacket(MeshPacket* packet, uint8_t* senderMac, bool fr
   lockMeshData();
   mqttEnqueue(packet);
   unlockMeshData();
-
-#ifdef HAS_LORA
-  // Bridge: forward ESP-NOW sensor data (0x01) to LoRa.
-  // loraBridgePacket filters non-0x01 packets and deduplicates by srcMac in the
-  // TX queue, so chatty nodes don't fill the queue with stale readings.
-  if (!fromLora) {
-    loraBridgePacket(packet);
-  }
-
-  // Welcome: when a node announces itself over LoRa, schedule RIC 8 + RIC 224 reply in 10s
-  if (fromLora && (packet->type == MESH_TYPE_PING || packet->appId == 0x06)) {
-    char nodeName[32] = {};
-    if (packet->payloadLen > 0) {
-      uint8_t nlen = packet->payloadLen < 31 ? packet->payloadLen : 31;
-      memcpy(nodeName, packet->payload, nlen);
-      nodeName[nlen] = '\0';
-    }
-    scheduleLoRaWelcome(packet->srcMac, nodeName);
-  }
-#endif
-}
-
-// Called by the mesh library for ESP-NOW packets
-void onMeshMessage(MeshPacket* packet, uint8_t* senderMac) {
-  handleIncomingPacket(packet, senderMac, false);
-}
-
-// Called by lora.cpp for LoRa-received packets
-static void onLoRaMessage(MeshPacket* packet, uint8_t* senderMac) {
-  handleIncomingPacket(packet, senderMac, true);
 }
 
 // --- PROTOCOL V2 ---
 static bool _homeChannelReady = false;
 
-// Home channel (slot 2) from secrets.h. Sensors need the same name, salt and key.
-static void setupHomeChannel() {
+// Name, position, channels and LoRa settings for the mesh library. Kept: LoRa starts with it after mesh.begin().
+static UMNodeConfig _meshCfg;
+
+static void setupMeshConfig() {
+  UMConfig::loadDefaults(_meshCfg);
+#if defined(MESH_LATITUDE) && defined(MESH_LONGITUDE)
+  _meshCfg.latitude  = MESH_LATITUDE;    // optional, from secrets.h
+  _meshCfg.longitude = MESH_LONGITUDE;
+#endif
+  // Home channel (slot 2) from secrets.h. Sensors need the same name, salt and key.
 #if defined(HOME_CHANNEL_NAME) && defined(HOME_CHANNEL_KEY)
   #ifndef HOME_CHANNEL_SALT
     #define HOME_CHANNEL_SALT ""
@@ -557,18 +317,14 @@ static void setupHomeChannel() {
   // Without a key of its own the channel would use the key every UniversalMesh board knows
   static_assert(sizeof(HOME_CHANNEL_KEY) > 16 && sizeof(HOME_CHANNEL_KEY) <= sizeof(UMChannelSlot::key),
                 "HOME_CHANNEL_KEY must be 16 to 32 characters");
-  static UMNodeConfig cfg;   // static: too large for the setup() stack
-  UMConfig::loadDefaults(cfg);
-  #if defined(MESH_LATITUDE) && defined(MESH_LONGITUDE)
-  cfg.latitude  = MESH_LATITUDE;
-  cfg.longitude = MESH_LONGITUDE;
-  #endif
-  UMChannelSlot& slot = cfg.channels[UM_WIJK_CHANNEL_SLOT];
+  UMChannelSlot& slot = _meshCfg.channels[UM_WIJK_CHANNEL_SLOT];
   slot.enabled = true;
   strlcpy(slot.channelId, HOME_CHANNEL_NAME, sizeof(slot.channelId));
   strlcpy(slot.salt,      HOME_CHANNEL_SALT, sizeof(slot.salt));
   strlcpy(slot.key,       HOME_CHANNEL_KEY,  sizeof(slot.key));
-  mesh.configureFromConfig(cfg);
+#endif
+  mesh.configureFromConfig(_meshCfg);
+#if defined(HOME_CHANNEL_NAME) && defined(HOME_CHANNEL_KEY)
   _homeChannelReady = mesh.channelAt(UM_WIJK_CHANNEL_SLOT).valid;
   Serial.printf("[HOME] Home channel '%s' %s\n", HOME_CHANNEL_NAME, _homeChannelReady ? "ready" : "FAILED");
 #else
@@ -578,7 +334,7 @@ static void setupHomeChannel() {
 
 // Called by the mesh library (from loop()) for v2 packets on a channel we can read: 1, 112 or the Home channel.
 // The library has checked the packet's authentication code by now. Only the Home channel goes to MQTT, so nobody
-// outside can write to the broker through channel 1 or 112. v2 packets are not sent on to LoRa.
+// outside can write to the broker through channel 1 or 112. Packets from other Wijks arrive over LoRa.
 static void onMeshMessageV2(const MeshPacketV2* packet, const uint8_t* payload, size_t len, bool is112,
                             const uint8_t* senderMac) {
   int slot = mesh.findChannelSlotByHash(packet->channelHash);
@@ -618,6 +374,7 @@ static UMWijkEntry   _wijkSnap[WijkDirectory::CAPACITY];
 static size_t        _wijkSnapCount = 0;
 static size_t        _v2ClientCount = 0;
 static volatile bool _wijkDiscoverRequested = false;
+static struct { uint32_t tx, rx, airtimeMs, budgetMs; int16_t rssi; } _loraSnap = {};
 
 static void loopWijks() {
   static unsigned long lastSync = 0;
@@ -629,6 +386,9 @@ static void loopWijks() {
   lastSync = millis();
 
   lockMeshData();
+  _loraSnap = { mesh.stats().loraTxPackets, mesh.stats().loraRxPackets,
+                mesh.wtwRouter().dutyCycle().usedMsInWindow(millis()), mesh.wtwRouter().dutyCycle().getHourlyBudgetMs(),
+                mesh.stats().lastLoRaRssi };
   _wijkSnapCount = 0;
   for (size_t i = 0; i < WijkDirectory::CAPACITY; i++) {
     const UMWijkEntry* e = mesh.wijkDirectory().at(i);
@@ -658,6 +418,100 @@ static void loopWijks() {
   unlockMeshData();
 }
 
+// Messages from the dashboard or MQTT. The web server runs in another task, so loop() does the sending.
+struct ChatMessage {
+  char    channel[sizeof(UMChannelSlot::channelId)];
+  uint8_t wijk[6];                        // zero = this Wijk, broadcast = all Wijks
+  uint8_t client[6];                      // broadcast = everyone
+  char    text[UM_MAX_PAYLOAD_SIZE + 1];
+};
+static QueueHandle_t _chatQueue = nullptr;
+
+static void loopChat() {
+  ChatMessage m;
+  if (!_chatQueue || xQueueReceive(_chatQueue, &m, 0) != pdTRUE) return;
+  bool    is112  = strcmp(m.channel, UM_CHANNEL_112_NAME) == 0;   // always goes to every Wijk
+  bool    remote = !is112 && !umMacIsZero(m.wijk) && !umMacEqual(m.wijk, mesh.localMac());
+  bool    all    = is112 || umMacIsBroadcast(m.wijk);
+  uint8_t type   = is112 ? UM_PAYLOAD_EMERGENCY_TEXT : UM_PAYLOAD_CHAT_TEXT;
+  // sendV2Dial() does not tell whether LoRa took the message (radio off, or this hour's airtime used up); the router does
+  uint32_t loraBefore = mesh.wtwRouter().stats().forwardedToLoRa;
+  bool ok     = mesh.sendV2Dial(m.channel, m.wijk, m.client, type, 0x01, (const uint8_t*)m.text, strlen(m.text));
+  bool onLora = mesh.wtwRouter().stats().forwardedToLoRa != loraBefore;
+  if (remote && !all && !onLora) ok = false;
+  const char* note = !ok ? "[NOT SENT] " : (all && !onLora) ? "[THIS WIJK ONLY] " : "";
+  String shown = String(note) + m.text;
+  lockMeshData();
+  logPacketV2(type, mesh.localMac(), mesh.localMac(), 0x01, (const uint8_t*)shown.c_str(), shown.length(), m.channel,
+              nullptr, is112, !umMacIsBroadcast(m.client) ? m.client : remote ? m.wijk : nullptr);
+  unlockMeshData();
+  char line[96];
+  snprintf(line, sizeof(line), "[V2 TX] ch=%s %u bytes %s%s", m.channel, (unsigned)strlen(m.text),
+           ok ? "sent" : "NOT SENT", ok && onLora ? " (LoRa)" : ok && all ? " (this Wijk only)" : "");
+  Serial.println(line);
+  addSerialLog(line);
+}
+
+// Checks a message and queues it for loopChat(). Returns nullptr when queued, otherwise what is wrong with it.
+static const char* queueChat(const char* channel, const char* text, const char* wijk, const char* client) {
+  static const char* const BUSY = "busy, try again";
+  ChatMessage m = {};
+  if (!text[0])                           return "empty message";
+  if (strlen(text) > UM_MAX_PAYLOAD_SIZE) return "message too long";
+  if (!channel[0] || strlen(channel) >= sizeof(m.channel) || mesh.findChannelSlotByName(channel) < 0)
+                                          return "unknown channel";
+  if (wijk[0] && !umParseMacString(wijk, m.wijk))       return "invalid wijk";
+  umMacSetBroadcast(m.client);
+  if (client[0] && !umParseMacString(client, m.client)) return "invalid client";
+  strlcpy(m.channel, channel, sizeof(m.channel));
+  strlcpy(m.text,    text,    sizeof(m.text));
+  return _chatQueue && xQueueSend(_chatQueue, &m, 0) == pdTRUE ? nullptr : BUSY;
+}
+
+// POST /api/send {"channel":"home","text":"...","wijk":"AA:BB:CC:DD:EE:FF","client":"AA:BB:CC:DD:EE:FF"}
+// Without wijk: this Wijk (FF:FF:FF:FF:FF:FF = all Wijks). Without client: everyone there.
+static void setupSendApi(AsyncWebServer& server) {
+  _chatQueue = xQueueCreate(4, sizeof(ChatMessage));
+  server.on("/api/send", HTTP_POST,
+    [](AsyncWebServerRequest *request) {
+      if (request->contentLength() == 0) request->send(400, "application/json", "{\"error\":\"empty request\"}");
+    },
+    nullptr,
+    [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
+      auto fail = [request](int code, const char* why) {
+        request->send(code, "application/json", String("{\"error\":\"") + why + "\"}");
+      };
+      if (index != 0) return;
+      if (len != total) return fail(413, "request too large");
+      JsonDocument doc;
+      if (deserializeJson(doc, data, len)) return fail(400, "invalid JSON");
+      const char* error = queueChat(doc["channel"] | "", doc["text"] | "", doc["wijk"] | "", doc["client"] | "");
+      if (error) return fail(strncmp(error, "busy", 4) == 0 ? 429 : 400, error);
+      request->send(200, "application/json", "{\"status\":\"queued\"}");
+    });
+}
+
+// Message on MQTT_LORA_TX_TOPIC: plain text, or the same JSON as /api/send ("payload" and "dest" work too, as before).
+// Unless the JSON says otherwise it goes to all Wijks on the Home channel. Called from loop().
+static void onMqttMessage(const char* topic, byte* payload, unsigned int length) {
+  char buf[400];
+  if (length == 0 || length >= sizeof(buf)) return;
+  memcpy(buf, payload, length);
+  buf[length] = '\0';
+  JsonDocument doc;
+  if (deserializeJson(doc, buf) || !doc.is<JsonObject>()) {
+    doc.clear();
+    doc["text"] = buf;
+  }
+  const char* channel = doc["channel"] | (_homeChannelReady ? mesh.channelAt(UM_WIJK_CHANNEL_SLOT).channelName : "");
+  const char* error = strcmp(channel, UM_CHANNEL_112_NAME) == 0 ? "no 112 from MQTT"   // a wrong automation would alarm every Wijk
+    : queueChat(channel, doc["text"] | (doc["payload"] | ""), doc["wijk"] | "FF:FF:FF:FF:FF:FF", doc["client"] | (doc["dest"] | ""));
+  char line[96];
+  snprintf(line, sizeof(line), "[MQTT] Message for channel '%.23s': %s", channel, error ? error : "queued");
+  Serial.println(line);
+  addSerialLog(line);
+}
+
 static void setupWijkApi(AsyncWebServer& server) {
   // Registered before /api/wijks: that handler also matches everything below its own path
   server.on("/api/wijks/discover", HTTP_POST, [](AsyncWebServerRequest *request) {
@@ -680,8 +534,17 @@ static void setupWijkApi(AsyncWebServer& server) {
     doc["cluster"] = mesh.isClusterModeEnabled();
     doc["home"]    = _homeChannelReady ? mesh.channelAt(UM_WIJK_CHANNEL_SLOT).channelName : "";
     doc["mqtt"]    = (bool)_mqttUp;
+    doc["send"]    = true;   // this coordinator has /api/send
+    JsonObject lora = doc["lora"].to<JsonObject>();
+    lora["active"] = mesh.isLoRaExActive();
+    lora["mhz"]    = serialized(String(UM_LORA_FREQ_MHZ, 3));
     JsonArray arr = doc["wijks"].to<JsonArray>();
     lockMeshData();
+    lora["tx"]        = _loraSnap.tx;
+    lora["rx"]        = _loraSnap.rx;
+    lora["rssi"]      = _loraSnap.rssi;        // of the last packet heard, 0 = none yet
+    lora["airtime_s"] = _loraSnap.airtimeMs / 1000;   // sent in the past hour
+    lora["budget_s"]  = _loraSnap.budgetMs / 1000;    // allowed per hour
     doc["clients"] = _v2ClientCount;
     unsigned long now = millis();
     for (size_t i = 0; i < _wijkSnapCount; i++) {
@@ -780,38 +643,28 @@ void setup() {
   _mqtt.setBufferSize(640);               // topic + largest payload; the default 256 is too small for both
   _mqttNetClient.setConnectionTimeout(2000);
   _mqtt.setSocketTimeout(1);  // 1s max — fast enough to recover, short enough not to stall loop()
-#ifdef HAS_LORA
-  _mqtt.setCallback(mqttLoRaTxCallback);
-#endif
+  _mqtt.setCallback(onMqttMessage);
   mqttConnect();
 
   // 2. Initialize Universal Mesh on the Router's Channel
-#if defined(MESH_LATITUDE) && defined(MESH_LONGITUDE)
-  mesh.setLocation(MESH_LATITUDE, MESH_LONGITUDE);  // optional, from secrets.h
-#endif
-  setupHomeChannel();
-  if (mesh.begin(chan, MESH_COORDINATOR)) {
+  setupMeshConfig();
+  if (mesh.begin(chan, MESH_WTW_GATEWAY)) {
     Serial.println("[SYSTEM] Universal Mesh Online.");
     mesh.onReceive(onMeshMessage);
     mesh.onReceiveV2(onMeshMessageV2);
     char meshMsg[64];
     snprintf(meshMsg, sizeof(meshMsg), "[MESH] Online on channel %d", chan);
     addSerialLog(meshMsg);
+    // LoRa link to other Wijks. Without it the library goes on as a plain coordinator.
+    bool loraOk = mesh.enableLoRaEx(_meshCfg);
+    snprintf(meshMsg, sizeof(meshMsg), "[LORA] %.3f MHz SF%d BW%.1f %s", UM_LORA_FREQ_MHZ, UM_LORA_SF, UM_LORA_BW_KHZ,
+             loraOk ? "ready" : "FAILED - this Wijk only");
+    Serial.println(meshMsg);
+    addSerialLog(meshMsg);
   } else {
     Serial.println("[ERROR] Mesh Initialization Failed!");
     addSerialLog("[ERROR] Mesh init failed!");
   }
-
-#ifdef HAS_LORA
-  // 2b. Initialize LoRa radio and wire its receive path into onLoRaMessage
-  //     (separate from ESP-NOW callback to prevent bridging loops)
-  loraOnReceive(onLoRaMessage);
-  setupLoRa();
-  addSerialLog("[LORA] LR1121 bridge active (868 MHz SF12)");
-  // Put LoRa radio in standby when OTA starts — stops ISR storms during flash write
-  setOtaBeginCallback(loraStandby);
-  setOtaEndCallback(loraResume);
-#endif
 
   // 3. Setup REST API Endpoint for Injecting Packets
   server.on("/api/tx", HTTP_POST,
@@ -844,19 +697,6 @@ void setup() {
       }
 
       mesh.send(destMac, MESH_TYPE_DATA, appId, payloadBytes, payloadLen, ttl);
-#ifdef HAS_LORA
-      // Also broadcast over LoRa so LoRa-only nodes receive coordinator messages
-      MeshPacket loraPkt = {};
-      loraPkt.type       = MESH_TYPE_DATA;
-      loraPkt.ttl        = ttl;
-      loraPkt.msgId      = (uint32_t)(millis() ^ (esp_random() & 0xFFFF));
-      memcpy(loraPkt.destMac, destMac, 6);
-      esp_wifi_get_mac(WIFI_IF_STA, loraPkt.srcMac);
-      loraPkt.appId      = appId;
-      loraPkt.payloadLen = payloadLen;
-      memcpy(loraPkt.payload, payloadBytes, payloadLen);
-      loraSendPacket(&loraPkt);
-#endif
       request->send(200, "application/json", "{\"status\":\"data_sent\"}");
     }
   );
@@ -865,18 +705,6 @@ void setup() {
   server.on("/api/discover", HTTP_GET, [](AsyncWebServerRequest *request) {
     uint8_t broadcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
     mesh.send(broadcastMac, MESH_TYPE_PING, 0x00, nullptr, 0, 4);
-#ifdef HAS_LORA
-    // Ping over LoRa too so LoRa-only nodes can announce themselves
-    MeshPacket pingPkt = {};
-    pingPkt.type   = MESH_TYPE_PING;
-    pingPkt.ttl    = 4;
-    pingPkt.msgId  = (uint32_t)(millis() ^ (esp_random() & 0xFFFF));
-    memset(pingPkt.destMac, 0xFF, 6);
-    esp_wifi_get_mac(WIFI_IF_STA, pingPkt.srcMac);
-    pingPkt.appId      = 0x00;
-    pingPkt.payloadLen = 0;
-    loraSendPacket(&pingPkt);
-#endif
     request->send(200, "application/json", "{\"status\":\"discovery_initiated\"}");
   });
 
@@ -900,12 +728,7 @@ void setup() {
       o["last_seen_seconds_ago"] = (now - snap[i].lastSeen) / 1000;
       if (snap[i].name[0]) o["name"] = snap[i].name;
       if (snap[i].v2) o["proto"] = 2;
-      o["transport"] = snap[i].transport == TRANSPORT_LORA_868  ? "lora_868"  :
-                       snap[i].transport == TRANSPORT_LORA_2400 ? "lora_2400" : "espnow";
-      if (snap[i].transport == TRANSPORT_LORA_868 || snap[i].transport == TRANSPORT_LORA_2400) {
-        o["rssi_dbm"] = serialized(String(snap[i].loraRssi, 1));
-        o["snr_db"]   = serialized(String(snap[i].loraSNR,  1));
-      }
+      o["transport"] = "espnow";
     }
     String out; serializeJson(doc, out); return out;
   };
@@ -929,38 +752,8 @@ void setup() {
     request->send(200, "application/json", resp);
   });
 
-#ifdef HAS_LORA
-  // LoRa direct TX — broadcasts a text message over LoRa as a MeshPacket
-  server.on("/api/lora/tx", HTTP_POST,
-    [](AsyncWebServerRequest *request) {},
-    nullptr,
-    [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
-      JsonDocument doc;
-      deserializeJson(doc, data, len);
-      const char* text = doc["payload"] | "";
-      float freqMHz    = doc["freq"]    | 0.0f;
-      uint8_t textLen  = (uint8_t)strnlen(text, 190);
-
-      MeshPacket pkt = {};
-      pkt.type       = MESH_TYPE_DATA;
-      pkt.ttl        = 3;
-      pkt.msgId      = (uint32_t)(millis() ^ (esp_random() & 0xFFFF));
-      memset(pkt.destMac, 0xFF, 6);
-      esp_wifi_get_mac(WIFI_IF_STA, pkt.srcMac);
-      pkt.appId      = 0x01;
-      pkt.payloadLen = textLen;
-      memcpy(pkt.payload, text, textLen);
-
-      bool ok = loraSendPacket(&pkt, freqMHz);
-      char resp[64];
-      snprintf(resp, sizeof(resp), "{\"status\":\"%s\",\"freq\":%.3f}",
-               ok ? "queued" : "queue_full", freqMHz > 0 ? freqMHz : (float)868.0);
-      request->send(200, "application/json", resp);
-    }
-  );
-#endif
-
   setupWijkApi(server);
+  setupSendApi(server);
   initWebDashboard(server);
   server.begin();
   Serial.println("[SYSTEM] REST API Gateway Ready.");
@@ -973,10 +766,6 @@ void loop() {
   // During OTA: yield entirely to the OTA handler — no SPI/MQTT/mesh competition
   if (isOtaInProgress()) return;
 
-#ifdef HAS_LORA
-  loopLoRa();
-  drainLoRaWelcomes();
-#endif
   mqttConnect();
   _mqtt.loop();
   mqttDrain();
@@ -984,6 +773,7 @@ void loop() {
   // Let the mesh library do its background work
   mesh.update();
   loopWijks();
+  loopChat();
 
   // Temporary USB Serial Bypass for testing
   if (Serial.available()) {

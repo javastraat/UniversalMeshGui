@@ -310,6 +310,24 @@ static void um_rebuild_rows(void)
 #ifdef USE_HOME_CHANNEL
 static unsigned long um_lastTry = 0;
 
+// v2 messages for this pager or for everyone: show them in the log. Commands are not accepted here: channel 1 is public.
+static void um_on_receive_v2(const MeshPacketV2 *pkt, const uint8_t *payload, size_t len, bool is112, const uint8_t *)
+{
+    if (pkt->payloadType != UM_PAYLOAD_CHAT_TEXT && pkt->payloadType != UM_PAYLOAD_EMERGENCY_TEXT) return;
+    char text[UM_MAX_PAYLOAD_SIZE + 1];
+    if (len > UM_MAX_PAYLOAD_SIZE) len = UM_MAX_PAYLOAD_SIZE;
+    for (size_t i = 0; i < len; i++) text[i] = (payload[i] >= 0x20 && payload[i] < 0x7F) ? (char)payload[i] : '.';
+    text[len] = '\0';
+    int slot = um_mesh.findChannelSlotByHash(pkt->channelHash);
+    const char *channel = slot >= 0 ? um_mesh.channelAt(slot).channelName : "?";
+    char line[72], full[UM_FULL_LEN];
+    snprintf(line, sizeof(line), "%s[%s] %s", is112 ? "!! " : "", channel, text);
+    snprintf(full, sizeof(full), "%sMessage on channel %s\nFrom: %02X:%02X:%02X:%02X:%02X:%02X\n\n%s",
+             is112 ? "EMERGENCY\n" : "", channel, pkt->srcMac[0], pkt->srcMac[1], pkt->srcMac[2],
+             pkt->srcMac[3], pkt->srcMac[4], pkt->srcMac[5], text);
+    um_log_push(line, full);
+}
+
 // Find our own coordinator; runs in its own task, the screen keeps working meanwhile
 static void um_home_connect(void)
 {
@@ -378,6 +396,7 @@ static void um_discovery_task(void *param)
 
 #ifdef USE_HOME_CHANNEL
     um_mesh.onReceive(um_on_receive);
+    um_mesh.onReceiveV2(um_on_receive_v2);
     um_home_connect();
 #else
     um_log_push("Scanning channels 1-13...");

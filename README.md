@@ -338,6 +338,12 @@ The `coordinator_eth_elite` / `coordinator_eth_elite_ota` builds add:
   ```
   The sensor builds `node_sensor_esp32`, `node_sensor_t8_s3`, `node_sensor_c6` and `node_sensor_tlora_pager` switch to the Home channel by themselves when it is set; they also need `HOME_WIJK_MAC`, the MAC of your coordinator, so they do not join someone else's. Commands (`cmd:...`) still use v1 packets.
   The MAC in the topic is 12 lowercase hex digits. Binary payloads are published as hex. These builds also connect to MQTT over WiFi when there is no Ethernet cable.
+- **LoRa link to other Wijks (`coordinator_eth_elite_lora` builds)** — the LR1121 shield runs as a UniversalMesh WTW gateway on 869.556 MHz, 62.5 kHz, SF7, CR 4/5, sync word `0x68`, at most 10 % airtime per hour. Every board on the link needs these settings (`UM_LORA_*` in `coordinators.ini`). It carries v2 packets only; v1 nodes stay on ESP-NOW. Another Wijk reads your message only if it has the same channel: everyone has `1` and `112`, the Home channel only boards with your key.
+- **Sending messages** — *Send Message* on the dashboard, or `POST /api/send`:
+  ```json
+  {"channel": "1", "text": "Hello", "wijk": "AA:BB:CC:DD:EE:FF", "client": "AA:BB:CC:DD:EE:FF"}
+  ```
+  Without `wijk` it stays in your own Wijk, `FF:FF:FF:FF:FF:FF` means all Wijks. Without `client` it is for everyone there. Over MQTT, publish plain text or the same JSON to `{MESH_NETWORK}/{MESH_HOSTNAME}/lora/tx`; unless the JSON says otherwise it goes to all Wijks on the Home channel. Channel `112` is refused there.
 - **Coordinator status topic** — retained runtime status is published to:
   ```
   {MESH_NETWORK}/{MESH_HOSTNAME}/coordinator/status
