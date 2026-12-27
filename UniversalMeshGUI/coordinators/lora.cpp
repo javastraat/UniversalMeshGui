@@ -182,16 +182,16 @@ void setupLoRa() {
   //    at calibration time the chip returns CMD_FAIL (-707). Default is 1.6V;
   //    the T-LR1121 module needs 3.0V.
   //    Calling setTCXO(3.0) *after* begin() is too late — calibration has already run.
-  int state = _radio.begin(
-    (float)LORA_FREQ_MHZ,
-    (float)LORA_BW,
-    LORA_SF,
-    LORA_CR,
-    LORA_SYNC_WORD,
-    LORA_POWER,
-    LORA_PREAMBLE,
-    3.0f              // TCXO voltage for T-LR1121 module
-  );
+  _radio.tcxoVoltage = Voltage3V0;   // T-LR1121 module, must be set before begin()
+  ConfigLoRa_t cfg;
+  cfg.frequency       = RADIOLIB_UNIT_MEGA_FLT(LORA_FREQ_MHZ);
+  cfg.bandwidth       = RADIOLIB_UNIT_KILO_FLT(LORA_BW);
+  cfg.spreadingFactor = LORA_SF;
+  cfg.codingRate      = LORA_CR;
+  cfg.syncWord        = LORA_SYNC_WORD;
+  cfg.power           = LORA_POWER;
+  cfg.preambleLength  = LORA_PREAMBLE;
+  int state = _radio.begin(cfg);
   if (state != RADIOLIB_ERR_NONE) {
     Serial.printf("[LORA] begin() FAILED code=%d\n", state);
     return;
@@ -205,8 +205,7 @@ void setupLoRa() {
   _radio.setRfSwitchTable(_rfswitch_pins, _rfswitch_table);
 
   // One ISR handles both TX-done and RX-done (see comment above _isrRadio)
-  _radio.setPacketSentAction(_isrRadio);
-  _radio.setPacketReceivedAction(_isrRadio);
+  _radio.setIrqAction(_isrRadio);
   state = _radio.startReceive();
   if (state != RADIOLIB_ERR_NONE) {
     Serial.printf("[LORA] startReceive FAILED code=%d\n", state);
@@ -247,8 +246,7 @@ void loraStandby() {
 void loraResume() {
   _rxReady = false;
   _txDone  = false;
-  _radio.setPacketSentAction(_isrRadio);
-  _radio.setPacketReceivedAction(_isrRadio);
+  _radio.setIrqAction(_isrRadio);
   _radio.startReceive();
   Serial.println("[LORA] Radio resumed.");
 }
@@ -358,7 +356,7 @@ void loopLoRa() {
 
     // Per-packet frequency override — restore to default after TX
     if (tx.freqMHz > 0.0f && tx.freqMHz != (float)LORA_FREQ_MHZ) {
-      _radio.setFrequency(tx.freqMHz);
+      _radio.setFrequency(RADIOLIB_UNIT_MEGA_FLT(tx.freqMHz));
       Serial.printf("[LORA] TX on %.3f MHz\n", tx.freqMHz);
     }
 
@@ -368,7 +366,7 @@ void loopLoRa() {
     } else {
       Serial.printf("[LORA] TX start failed code=%d\n", state);
       _txTail = (_txTail + 1) % LORA_TX_QUEUE_SIZE;
-      if (tx.freqMHz > 0.0f) _radio.setFrequency((float)LORA_FREQ_MHZ);
+      if (tx.freqMHz > 0.0f) _radio.setFrequency(RADIOLIB_UNIT_MEGA_FLT(LORA_FREQ_MHZ));
       _radio.startReceive();
     }
   }
@@ -382,7 +380,7 @@ void loopLoRa() {
     _txTail = (_txTail + 1) % LORA_TX_QUEUE_SIZE;
     // Restore default listening frequency if we switched for this packet
     if (txFreq > 0.0f && txFreq != (float)LORA_FREQ_MHZ) {
-      _radio.setFrequency((float)LORA_FREQ_MHZ);
+      _radio.setFrequency(RADIOLIB_UNIT_MEGA_FLT(LORA_FREQ_MHZ));
       Serial.printf("[LORA] TX complete. Restored to %.3f MHz\n", (float)LORA_FREQ_MHZ);
     } else {
       Serial.println("[LORA] TX complete.");

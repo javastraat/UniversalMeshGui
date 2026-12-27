@@ -580,6 +580,9 @@ void setup() {
   mqttConnect();
 
   // 2. Initialize Universal Mesh on the Router's Channel
+#if defined(MESH_LATITUDE) && defined(MESH_LONGITUDE)
+  mesh.setLocation(MESH_LATITUDE, MESH_LONGITUDE);  // optional, from secrets.h
+#endif
   if (mesh.begin(chan, MESH_COORDINATOR)) {
     Serial.println("[SYSTEM] Universal Mesh Online.");
     mesh.onReceive(onMeshMessage);
