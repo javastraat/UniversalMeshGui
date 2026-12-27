@@ -336,7 +336,8 @@ The `coordinator_eth_elite` / `coordinator_eth_elite_ota` builds add:
   ```
   {MESH_NETWORK}/{MESH_HOSTNAME}/nodes/{mac}/{appId}
   ```
-  The MAC is 12 lowercase hex digits. Binary payloads are published as hex. These builds also connect to MQTT over WiFi when there is no Ethernet cable.
+  The sensor builds `node_sensor_esp32`, `node_sensor_t8_s3`, `node_sensor_c6` and `node_sensor_tlora_pager` switch to the Home channel by themselves when it is set; they also need `HOME_WIJK_MAC`, the MAC of your coordinator, so they do not join someone else's. Commands (`cmd:...`) still use v1 packets.
+  The MAC in the topic is 12 lowercase hex digits. Binary payloads are published as hex. These builds also connect to MQTT over WiFi when there is no Ethernet cable.
 - **Coordinator status topic** — retained runtime status is published to:
   ```
   {MESH_NETWORK}/{MESH_HOSTNAME}/coordinator/status

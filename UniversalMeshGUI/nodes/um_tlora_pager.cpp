@@ -7,6 +7,7 @@
 #include <esp_wifi.h>
 #include "UniversalMesh.h"
 #include "ota_update.h"
+#include "home_channel.h"
 
 // -------------------------------------------------------
 // Config
@@ -306,6 +307,36 @@ static void um_rebuild_rows(void)
 // -------------------------------------------------------
 // Discovery task (FreeRTOS)
 // -------------------------------------------------------
+#ifdef USE_HOME_CHANNEL
+static unsigned long um_lastTry = 0;
+
+// Find our own coordinator; runs in its own task, the screen keeps working meanwhile
+static void um_home_connect(void)
+{
+    char line[72];
+    um_log_push("Looking for own coordinator...");
+    um_channel = homeConnect(um_mesh, um_coordMac);
+    um_lastTry = millis();
+    if (um_channel == 0) {
+        um_log_push("Own coordinator not found");
+        um_state = UM_NO_COORD;
+        return;
+    }
+    memcpy(um_myMac, um_mesh.localMac(), 6);
+    snprintf(line, sizeof(line), "Registered on ch%d, home: %s", um_channel, HOME_CHANNEL_NAME);
+    um_log_push(line);
+    um_lastTemp = millis() - UM_TEMP_INTERVAL;
+    um_state    = UM_CONNECTED;
+}
+
+static void um_reconnect_task(void *param)
+{
+    um_home_connect();
+    um_task = NULL;
+    vTaskDelete(NULL);
+}
+#endif
+
 static void um_discovery_task(void *param)
 {
     char line[72];
@@ -335,6 +366,9 @@ static void um_discovery_task(void *param)
         return;
     }
 
+#ifdef USE_HOME_CHANNEL
+    homeSetup(um_mesh, NODE_NAME, um_coordMac);
+#endif
     if (!um_mesh.begin(1)) {
         um_log_push("ESP-NOW init FAILED!");
         vTaskDelete(NULL);
@@ -342,6 +376,10 @@ static void um_discovery_task(void *param)
     }
     um_log_push("ESP-NOW init OK");
 
+#ifdef USE_HOME_CHANNEL
+    um_mesh.onReceive(um_on_receive);
+    um_home_connect();
+#else
     um_log_push("Scanning channels 1-13...");
     um_channel = um_mesh.findCoordinatorChannel(NODE_NAME);
     snprintf(line, sizeof(line), "Channel scan returned: %d", um_channel);
@@ -385,6 +423,7 @@ static void um_discovery_task(void *param)
     um_lastHB   = millis() - UM_HB_INTERVAL;
     um_lastTemp = millis() - UM_TEMP_INTERVAL;
     um_state    = UM_CONNECTED;
+#endif
     um_task     = NULL;
     vTaskDelete(NULL);
 }
@@ -394,11 +433,23 @@ static void um_discovery_task(void *param)
 // -------------------------------------------------------
 static void um_timer_cb(lv_timer_t *t)
 {
+#ifdef USE_HOME_CHANNEL
+    if (um_state == UM_CONNECTED && !homeConnected(um_mesh, um_coordMac)) {
+        um_log_push("Coordinator lost");
+        um_state = UM_NO_COORD;
+    }
+    if (um_state == UM_NO_COORD && um_task == NULL && millis() - um_lastTry > 30000) {
+        um_lastTry = millis();
+        um_state   = UM_DISCOVERING;
+        if (xTaskCreate(um_reconnect_task, "um_disc", 8192, NULL, 5, &um_task) != pdPASS) um_state = UM_NO_COORD;
+    }
+#endif
     if (um_state == UM_CONNECTED) {
         um_mesh.update();
 
         unsigned long now = millis();
 
+#ifndef USE_HOME_CHANNEL   // v2 registers itself by name every 60 s, that is its heartbeat
         if (now - um_lastHB >= UM_HB_INTERVAL) {
             um_lastHB = now;
             uint8_t hb = 0x01;
@@ -407,6 +458,7 @@ static void um_timer_cb(lv_timer_t *t)
                          (const uint8_t *)NODE_NAME, strlen(NODE_NAME), 4);
             um_log_push("[HB] Heartbeat sent");
         }
+#endif
 
         if (now - um_lastTemp >= UM_TEMP_INTERVAL) {
             um_lastTemp = now;
@@ -416,7 +468,12 @@ static void um_timer_cb(lv_timer_t *t)
             doc["temp"] = serialized(String(tempC, 1));
             String payload;
             serializeJson(doc, payload);
-            if (um_mesh.sendToCoordinator(0x01, payload)) {
+#ifdef USE_HOME_CHANNEL
+            bool sent = um_mesh.sendHome(UM_PAYLOAD_SENSOR_JSON, 0x01, payload);
+#else
+            bool sent = um_mesh.sendToCoordinator(0x01, payload);
+#endif
+            if (sent) {
                 char line[48];
                 snprintf(line, sizeof(line), "[TX] Temp: %.1f C", tempC);
                 um_log_push(line);
@@ -555,7 +612,7 @@ static void um_build_mesh_ui(void)
     lv_obj_set_style_radius(um_log_cont, 2, LV_PART_SCROLLBAR);
 
     um_mutex = xSemaphoreCreateMutex();
-    xTaskCreate(um_discovery_task, "um_disc", 4096, NULL, 5, &um_task);
+    xTaskCreate(um_discovery_task, "um_disc", 8192, NULL, 5, &um_task);
 
     um_timer = lv_timer_create(um_timer_cb, 500, NULL);
     lv_timer_ready(um_timer);

@@ -8,6 +8,7 @@
 #endif
 #include "UniversalMesh.h"
 #include "ota_update.h"
+#include "home_channel.h"
 
 #ifndef NODE_NAME
   #define NODE_NAME "sensor-node"
@@ -133,6 +134,9 @@ static void sendInfo(uint8_t* destMac, uint8_t appId) {
   mesh.send(destMac, MESH_TYPE_DATA, appId, out);
 }
 
+static bool isConnected();
+
+// Commands (cmd:...) arrive as v1 packets, also when the readings go over the Home channel
 void onMeshMessage(MeshPacket* packet, uint8_t* senderMac) {
 #ifdef HAS_RGB_LED
   ledFlash(LED_RX_BLINK);
@@ -153,7 +157,7 @@ void onMeshMessage(MeshPacket* packet, uint8_t* senderMac) {
 
   if (len < 4 || strncmp(msg, "cmd:", 4) != 0) return;
 
-  bool fromCoordinator = mesh.isCoordinatorFound() &&
+  bool fromCoordinator = isConnected() &&
                          (memcmp(packet->srcMac, coordinatorMac, 6) == 0);
   if (!fromCoordinator) {
     Serial.println("[CMD] Ignored — not from coordinator");
@@ -176,6 +180,22 @@ void onMeshMessage(MeshPacket* packet, uint8_t* senderMac) {
     Serial.println("[CMD] OTA requested");
   }
 }
+
+#ifdef USE_HOME_CHANNEL
+static bool isConnected() { return homeConnected(mesh, coordinatorMac); }
+
+static bool connectToCoordinator() {
+  meshChannel = homeConnect(mesh, coordinatorMac);
+#ifdef HAS_RGB_LED
+  setSteadyState(meshChannel ? LED_CONNECTED : LED_NO_COORDINATOR);
+#endif
+  if (meshChannel == 0) return false;
+  memcpy(myMac, mesh.localMac(), 6);
+  lastTemp = millis() - TEMP_INTERVAL;
+  return true;
+}
+#else
+static bool isConnected() { return mesh.isCoordinatorFound(); }
 
 // Discover coordinator, configure mesh, register callback. Returns true on success.
 static bool connectToCoordinator() {
@@ -209,6 +229,7 @@ static bool connectToCoordinator() {
 #endif
   return true;
 }
+#endif  // USE_HOME_CHANNEL
 
 void setup() {
   Serial.begin(115200);
@@ -229,6 +250,9 @@ void setup() {
   Serial.println("========================================");
   Serial.println("  Scanning for Coordinator...");
 
+#ifdef USE_HOME_CHANNEL
+  homeSetup(mesh, NODE_NAME, coordinatorMac);
+#endif
   mesh.begin(1);
   mesh.onReceive(onMeshMessage);
 
@@ -261,7 +285,7 @@ void loop() {
 
   mesh.update();
 
-  if (!mesh.isCoordinatorFound()) {
+  if (!isConnected()) {
 #ifdef HAS_RGB_LED
     if (ledState == LED_CONNECTED || ledState == LED_NO_COORDINATOR) {
       ledState = LED_CONNECTING;
@@ -285,6 +309,7 @@ void loop() {
 
   unsigned long now = millis();
 
+#ifndef USE_HOME_CHANNEL   // v2 registers itself by name every 60 s, that is its heartbeat
   if (now - lastHeartbeat >= HEARTBEAT_INTERVAL) {
     lastHeartbeat = now;
     uint8_t hb = 0x01;
@@ -296,6 +321,7 @@ void loop() {
     Serial.printf("[TX] Heartbeat | %02X:%02X:%02X:%02X:%02X:%02X\n",
                   myMac[0], myMac[1], myMac[2], myMac[3], myMac[4], myMac[5]);
   }
+#endif
 
   if (now - lastTemp >= TEMP_INTERVAL) {
     lastTemp = now;
@@ -309,7 +335,12 @@ void loop() {
     doc["temp"] = serialized(String(tempC, 1));
     String payload;
     serializeJson(doc, payload);
-    if (mesh.sendToCoordinator(0x01, payload)) {
+#ifdef USE_HOME_CHANNEL
+    bool sent = mesh.sendHome(UM_PAYLOAD_SENSOR_JSON, 0x01, payload);
+#else
+    bool sent = mesh.sendToCoordinator(0x01, payload);
+#endif
+    if (sent) {
 #ifdef HAS_RGB_LED
       ledFlash(LED_TX_BLINK);
 #endif
