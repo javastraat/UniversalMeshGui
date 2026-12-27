@@ -524,7 +524,8 @@ R"rawliteral(
       wijkNames_={};
       if(d.mac&&d.name) wijkNames_[d.mac.toUpperCase()]=d.name;
       list.forEach(w=>{ if(w.name) wijkNames_[w.mac.toUpperCase()]=w.name; });
-      document.getElementById('wijk-own').textContent='This Wijk: '+d.name+' \u00b7 '+d.clients+' client'+(d.clients===1?'':'s')+' \u00b7 cluster '+(d.cluster?'on':'off');
+      document.getElementById('wijk-own').textContent='This Wijk: '+d.name+' \u00b7 '+d.clients+' client'+(d.clients===1?'':'s')+' \u00b7 cluster '+(d.cluster?'on':'off')
+        +' \u00b7 Home channel: '+(d.home||'not set')+' \u00b7 MQTT '+(d.mqtt?'connected':'not connected');
       document.getElementById('wijk-empty').style.display=list.length?'none':'';
       document.getElementById('wijk-table').style.display=list.length?'':'none';
       list.sort((a,b)=>a.hops-b.hops||(a.name||a.mac).localeCompare(b.name||b.mac));

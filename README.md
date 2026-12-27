@@ -332,6 +332,11 @@ The `coordinator_eth_elite` / `coordinator_eth_elite_ota` builds add:
   ```
   {MESH_NETWORK}/{MESH_HOSTNAME}/nodes/{nodeName}/{appId}
   ```
+- **Home channel (`coordinator_eth_elite_lora` builds)** — an encrypted UniversalMesh v2 channel for your own sensors. Set `HOME_CHANNEL_NAME`, `HOME_CHANNEL_SALT` and `HOME_CHANNEL_KEY` in `secrets.h` and use the same values in every sensor. It is the only v2 channel published to MQTT; channel `1` and `112` are shown on the dashboard only:
+  ```
+  {MESH_NETWORK}/{MESH_HOSTNAME}/nodes/{mac}/{appId}
+  ```
+  The MAC is 12 lowercase hex digits. Binary payloads are published as hex. These builds also connect to MQTT over WiFi when there is no Ethernet cable.
 - **Coordinator status topic** — retained runtime status is published to:
   ```
   {MESH_NETWORK}/{MESH_HOSTNAME}/coordinator/status

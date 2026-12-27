@@ -48,7 +48,10 @@ extern void loraOnReceive(MeshReceiveCallback cb);
 static WiFiClient    _mqttNetClient;
 static PubSubClient  _mqtt(_mqttNetClient);
 static unsigned long _mqttLastAttempt = 0;
-constexpr unsigned long MQTT_RECONNECT_MS = 5000;
+constexpr unsigned long MQTT_RECONNECT_MS     = 5000;     // first retry; doubles up to the maximum while the broker is away
+constexpr unsigned long MQTT_RECONNECT_MAX_MS = 300000;
+static unsigned long _mqttRetryMs = MQTT_RECONNECT_MS;
+static volatile bool _mqttUp = false;                       // copy for the web server task
 static unsigned long _mqttLastCoordPub = 0;
 constexpr unsigned long MQTT_COORD_PUB_MS = 60000;
 
@@ -103,7 +106,7 @@ static void mqttLoRaTxCallback(const char* topic, byte* payload, unsigned int le
 
 // Publish queue — enqueued from ESP-NOW callback task, drained in loop()
 #define MQTT_QUEUE_SIZE 8
-struct MqttPub { char topic[96]; char payload[201]; };
+struct MqttPub { char topic[96]; char payload[2 * UM_MAX_PAYLOAD_SIZE + 1]; };  // room for a binary v2 payload as hex
 static MqttPub _mqttQueue[MQTT_QUEUE_SIZE];
 static int     _mqttQHead = 0;
 static int     _mqttQTail = 0;
@@ -363,14 +366,40 @@ static void mqttEnqueue(MeshPacket* packet) {
   _mqttQHead = next;
 }
 
+// Queue a v2 packet from the Home channel. The topic uses the MAC, not the node name: names are registered on the
+// public channel by anyone, the MAC is covered by the Home channel's authentication.
+// Must be called with _dataMutex held.
+static void mqttEnqueueHome(const MeshPacketV2* packet, const uint8_t* payload, size_t len) {
+  int next = (_mqttQHead + 1) % MQTT_QUEUE_SIZE;
+  if (next == _mqttQTail) return; // queue full, drop
+  MqttPub& msg = _mqttQueue[_mqttQHead];
+  snprintf(msg.topic, sizeof(msg.topic), "%s/%s/nodes/%02x%02x%02x%02x%02x%02x/%02x",
+           MESH_NETWORK, MESH_HOSTNAME,
+           packet->srcMac[0], packet->srcMac[1], packet->srcMac[2],
+           packet->srcMac[3], packet->srcMac[4], packet->srcMac[5], packet->appId);
+  if (len > UM_MAX_PAYLOAD_SIZE) len = UM_MAX_PAYLOAD_SIZE;
+  if (packet->payloadType == UM_PAYLOAD_SENSOR_BINARY) {
+    msg.payload[0] = '\0';
+    for (size_t i = 0; i < len; i++) snprintf(msg.payload + i * 2, 3, "%02X", payload[i]);
+  } else {
+    memcpy(msg.payload, payload, len);
+    msg.payload[len] = '\0';
+  }
+  _mqttQHead = next;
+}
+
 // Called from loop() — safe context for network I/O.
 static void mqttDrain() {
   lockMeshData();
   int head = _mqttQHead;
   unlockMeshData();
   while (_mqttQTail != head) {
-    if (!_mqtt.publish(_mqttQueue[_mqttQTail].topic, _mqttQueue[_mqttQTail].payload)) break;
-    Serial.printf("[MQTT] %s → %s\n", _mqttQueue[_mqttQTail].topic, _mqttQueue[_mqttQTail].payload);
+    if (_mqtt.publish(_mqttQueue[_mqttQTail].topic, _mqttQueue[_mqttQTail].payload)) {
+      Serial.printf("[MQTT] %s → %s\n", _mqttQueue[_mqttQTail].topic, _mqttQueue[_mqttQTail].payload);
+    } else {
+      if (!_mqtt.connected()) break;   // keep it for after the reconnect
+      Serial.printf("[MQTT] Dropped, publish failed: %s\n", _mqttQueue[_mqttQTail].topic);  // must not block the rest
+    }
     _mqttQTail = (_mqttQTail + 1) % MQTT_QUEUE_SIZE;
   }
 }
@@ -411,10 +440,11 @@ static void mqttPublishCoordinatorData(bool force = false) {
 }
 
 static void mqttConnect() {
-  if (!isEthConnected()) return;
-  if (_mqtt.connected()) return;
+  _mqttUp = _mqtt.connected();
+  if (_mqttUp) return;
+  if (!isEthConnected() && WiFi.status() != WL_CONNECTED) return;
   unsigned long now = millis();
-  if (now - _mqttLastAttempt < MQTT_RECONNECT_MS) return;
+  if (now - _mqttLastAttempt < _mqttRetryMs) return;
   _mqttLastAttempt = now;
   Serial.printf("[MQTT] Connecting to %s:%d...", MQTT_BROKER, MQTT_PORT);
   String clientId = "mesh-" + String(MESH_HOSTNAME);
@@ -424,6 +454,8 @@ static void mqttConnect() {
   const char* pass = strlen(MQTT_PASS) ? MQTT_PASS : nullptr;
   if (_mqtt.connect(clientId.c_str(), user, pass, availabilityTopic, 1, true, "offline")) {
     Serial.println(" OK");
+    _mqttUp      = true;
+    _mqttRetryMs = MQTT_RECONNECT_MS;
     _mqtt.publish(availabilityTopic, "online", true);
     mqttPublishCoordinatorData(true);
 #ifdef HAS_LORA
@@ -431,7 +463,10 @@ static void mqttConnect() {
     Serial.printf("[MQTT] Subscribed to %s\n", MQTT_LORA_TX_TOPIC);
 #endif
   } else {
-    Serial.printf(" failed rc=%d\n", _mqtt.state());
+    // Each attempt holds up loop(), so try less often while the broker stays away
+    _mqttLastAttempt = millis();
+    _mqttRetryMs     = min(_mqttRetryMs * 2, MQTT_RECONNECT_MAX_MS);
+    Serial.printf(" failed rc=%d, next try in %lus\n", _mqtt.state(), _mqttRetryMs / 1000);
   }
 }
 
@@ -508,8 +543,42 @@ static void onLoRaMessage(MeshPacket* packet, uint8_t* senderMac) {
 }
 
 // --- PROTOCOL V2 ---
-// Called by the mesh library (from loop()) for v2 packets on a channel we can read: 1, 112 or a configured one.
-// Dashboard only: v2 packets are not sent on to MQTT or LoRa.
+static bool _homeChannelReady = false;
+
+// Home channel (slot 2) from secrets.h. Sensors need the same name, salt and key.
+static void setupHomeChannel() {
+#if defined(HOME_CHANNEL_NAME) && defined(HOME_CHANNEL_KEY)
+  #ifndef HOME_CHANNEL_SALT
+    #define HOME_CHANNEL_SALT ""
+  #endif
+  static_assert(sizeof(HOME_CHANNEL_NAME) > 1 && sizeof(HOME_CHANNEL_NAME) <= sizeof(UMChannelSlot::channelId),
+                "HOME_CHANNEL_NAME must be 1 to 23 characters");
+  static_assert(sizeof(HOME_CHANNEL_SALT) <= sizeof(UMChannelSlot::salt), "HOME_CHANNEL_SALT must be at most 31 characters");
+  // Without a key of its own the channel would use the key every UniversalMesh board knows
+  static_assert(sizeof(HOME_CHANNEL_KEY) > 16 && sizeof(HOME_CHANNEL_KEY) <= sizeof(UMChannelSlot::key),
+                "HOME_CHANNEL_KEY must be 16 to 32 characters");
+  static UMNodeConfig cfg;   // static: too large for the setup() stack
+  UMConfig::loadDefaults(cfg);
+  #if defined(MESH_LATITUDE) && defined(MESH_LONGITUDE)
+  cfg.latitude  = MESH_LATITUDE;
+  cfg.longitude = MESH_LONGITUDE;
+  #endif
+  UMChannelSlot& slot = cfg.channels[UM_WIJK_CHANNEL_SLOT];
+  slot.enabled = true;
+  strlcpy(slot.channelId, HOME_CHANNEL_NAME, sizeof(slot.channelId));
+  strlcpy(slot.salt,      HOME_CHANNEL_SALT, sizeof(slot.salt));
+  strlcpy(slot.key,       HOME_CHANNEL_KEY,  sizeof(slot.key));
+  mesh.configureFromConfig(cfg);
+  _homeChannelReady = mesh.channelAt(UM_WIJK_CHANNEL_SLOT).valid;
+  Serial.printf("[HOME] Home channel '%s' %s\n", HOME_CHANNEL_NAME, _homeChannelReady ? "ready" : "FAILED");
+#else
+  Serial.println("[HOME] No Home channel in secrets.h - v2 packets stay off MQTT");
+#endif
+}
+
+// Called by the mesh library (from loop()) for v2 packets on a channel we can read: 1, 112 or the Home channel.
+// The library has checked the packet's authentication code by now. Only the Home channel goes to MQTT, so nobody
+// outside can write to the broker through channel 1 or 112. v2 packets are not sent on to LoRa.
 static void onMeshMessageV2(const MeshPacketV2* packet, const uint8_t* payload, size_t len, bool is112,
                             const uint8_t* senderMac) {
   int slot = mesh.findChannelSlotByHash(packet->channelHash);
@@ -527,6 +596,10 @@ static void onMeshMessageV2(const MeshPacketV2* packet, const uint8_t* payload, 
   }
   logPacketV2(packet->payloadType, senderMac ? senderMac : packet->srcMac, packet->srcMac, packet->appId,
               payload, len, channel, ownWijk ? nullptr : packet->originWijkMac, is112);
+  if (_homeChannelReady && slot == UM_WIJK_CHANNEL_SLOT && !is112 &&
+      !umHasFlag(packet, UM_FLAG_UNENCRYPTED_HAM) && !umHasFlag(packet, UM_FLAG_PRIORITY_EMERGENCY)) {
+    mqttEnqueueHome(packet, payload, len);
+  }
   unlockMeshData();
 
   char logMsg[256];
@@ -605,6 +678,8 @@ static void setupWijkApi(AsyncWebServer& server) {
     doc["mac"]     = mac;
     doc["name"]    = mesh.nodeName();
     doc["cluster"] = mesh.isClusterModeEnabled();
+    doc["home"]    = _homeChannelReady ? mesh.channelAt(UM_WIJK_CHANNEL_SLOT).channelName : "";
+    doc["mqtt"]    = (bool)_mqttUp;
     JsonArray arr = doc["wijks"].to<JsonArray>();
     lockMeshData();
     doc["clients"] = _v2ClientCount;
@@ -702,6 +777,8 @@ void setup() {
 
   // --- MQTT ---
   _mqtt.setServer(MQTT_BROKER, MQTT_PORT);
+  _mqtt.setBufferSize(640);               // topic + largest payload; the default 256 is too small for both
+  _mqttNetClient.setConnectionTimeout(2000);
   _mqtt.setSocketTimeout(1);  // 1s max — fast enough to recover, short enough not to stall loop()
 #ifdef HAS_LORA
   _mqtt.setCallback(mqttLoRaTxCallback);
@@ -712,6 +789,7 @@ void setup() {
 #if defined(MESH_LATITUDE) && defined(MESH_LONGITUDE)
   mesh.setLocation(MESH_LATITUDE, MESH_LONGITUDE);  // optional, from secrets.h
 #endif
+  setupHomeChannel();
   if (mesh.begin(chan, MESH_COORDINATOR)) {
     Serial.println("[SYSTEM] Universal Mesh Online.");
     mesh.onReceive(onMeshMessage);
