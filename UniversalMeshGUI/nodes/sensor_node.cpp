@@ -186,6 +186,7 @@ static bool isConnected() { return homeConnected(mesh, coordinatorMac); }
 
 // v2 messages for this node or for everyone. Commands are not accepted here: channel 1 is public.
 static void onMeshMessageV2(const MeshPacketV2* packet, const uint8_t* payload, size_t len, bool is112, const uint8_t*) {
+  if (homeSearchReceive(mesh, packet, payload, len)) return;
   if (packet->payloadType != UM_PAYLOAD_CHAT_TEXT && packet->payloadType != UM_PAYLOAD_EMERGENCY_TEXT) return;
   int slot = mesh.findChannelSlotByHash(packet->channelHash);
   Serial.printf("[MSG] %sch %s: %.*s\n", is112 ? "EMERGENCY " : "", slot >= 0 ? mesh.channelAt(slot).channelName : "?",

@@ -327,7 +327,7 @@ The coordinator serves a responsive single-page dashboard on port 80.
 
 The `coordinator_eth_elite` / `coordinator_eth_elite_ota` builds add:
 
-- **W5500 Ethernet** as primary network. On boot, waits up to 5 s for cable, then up to 60 s for DHCP. Falls back to WiFi if no cable is detected.
+- **W5500 Ethernet** as primary network. On boot, waits up to 5 s for cable (`coordinator_eth_elite_lora` builds: 20 s), then up to 60 s for DHCP. Falls back to WiFi if no cable is detected. The `coordinator_eth_elite_lora` builds leave WiFi again when the cable comes up later; the mesh then uses the channel of the *Mesh* card.
 - **MQTT Bridge** — DATA packets are published to:
   ```
   {MESH_NETWORK}/{MESH_HOSTNAME}/nodes/{nodeName}/{appId}
@@ -336,7 +336,7 @@ The `coordinator_eth_elite` / `coordinator_eth_elite_ota` builds add:
   ```
   {MESH_NETWORK}/{MESH_HOSTNAME}/nodes/{mac}/{appId}
   ```
-  The sensor builds `node_sensor_esp32`, `node_sensor_t8_s3`, `node_sensor_c6` and `node_sensor_tlora_pager` switch to the Home channel by themselves when it is set; they also need `HOME_WIJK_MAC`, the MAC of your coordinator, so they do not join someone else's. Commands (`cmd:...`) still use v1 packets.
+  The sensor builds `node_sensor_esp32`, `node_sensor_t8_s3`, `node_sensor_c6` and `node_sensor_tlora_pager` switch to the Home channel by themselves when it is set; they find your coordinator by themselves, because only a coordinator with the same Home key can answer their search. So you can replace the coordinator without flashing the sensors again: a sensor searches again when it has had no answer for about three minutes. With more than one coordinator with that key a sensor takes the first that answers. Set `HOME_WIJK_MAC` to tie a sensor to one coordinator; that is needed for a coordinator with other firmware, which does not answer the search. Commands (`cmd:...`) still use v1 packets.
   The MAC in the topic is 12 lowercase hex digits. Binary payloads are published as hex. These builds also connect to MQTT over WiFi when there is no Ethernet cable.
 - **LoRa link to other Wijks (`coordinator_eth_elite_lora` builds)** — the LR1121 shield runs as a UniversalMesh WTW gateway on 869.556 MHz, 62.5 kHz, SF7, CR 4/5, sync word `0x68`, at most 10 % airtime per hour. Every board on the link needs these settings (`UM_LORA_*` in `coordinators.ini`). It carries v2 packets only; v1 nodes stay on ESP-NOW. Another Wijk reads your message only if it has the same channel: everyone has `1` and `112`, the Home channel only boards with your key.
 - **Sending messages** — *Send Message* on the dashboard, or `POST /api/send`:

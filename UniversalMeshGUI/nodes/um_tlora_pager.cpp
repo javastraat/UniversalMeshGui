@@ -313,6 +313,7 @@ static unsigned long um_lastTry = 0;
 // v2 messages for this pager or for everyone: show them in the log. Commands are not accepted here: channel 1 is public.
 static void um_on_receive_v2(const MeshPacketV2 *pkt, const uint8_t *payload, size_t len, bool is112, const uint8_t *)
 {
+    if (homeSearchReceive(um_mesh, pkt, payload, len)) return;
     if (pkt->payloadType != UM_PAYLOAD_CHAT_TEXT && pkt->payloadType != UM_PAYLOAD_EMERGENCY_TEXT) return;
     char text[UM_MAX_PAYLOAD_SIZE + 1];
     if (len > UM_MAX_PAYLOAD_SIZE) len = UM_MAX_PAYLOAD_SIZE;

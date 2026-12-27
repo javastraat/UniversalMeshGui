@@ -22,5 +22,5 @@
 // #define HOME_CHANNEL_NAME "my-home"                 // 1 to 23 characters
 // #define HOME_CHANNEL_SALT ""                        // up to 31 characters
 // #define HOME_CHANNEL_KEY  "PUT YOUR OWN KEY HERE"   // 16 to 32 characters
-// #define HOME_WIJK_MAC     "AA:BB:CC:DD:EE:FF"       // sensors: MAC of your own coordinator
+// #define HOME_WIJK_MAC     "AA:BB:CC:DD:EE:FF"       // sensors: only this coordinator (default: search by Home key)
 #endif

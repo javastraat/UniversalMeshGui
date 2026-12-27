@@ -7,6 +7,7 @@
 #include "UniversalMesh.h"
 #include "web/web.h"
 #include "settings.h"
+#include "../home_search.h"
 
 #ifndef MESH_HOSTNAME
   #define MESH_HOSTNAME "universalmesh"
@@ -92,6 +93,7 @@ struct KnownNode {
   bool          active;
   char          name[32];
   bool          v2;          // node speaks protocol v2
+  bool          readingName; // name comes from a reading, the node has not announced it: only for the dashboard
 };
 KnownNode meshNodes[MAX_NODES];
 
@@ -131,7 +133,8 @@ static void mqttEnqueue(MeshPacket* packet) {
   char nodeId[32] = {0};
   for (int i = 0; i < MAX_NODES; i++) {
     if (meshNodes[i].active && memcmp(meshNodes[i].mac, packet->srcMac, 6) == 0) {
-      if (meshNodes[i].name[0]) strncpy(nodeId, meshNodes[i].name, sizeof(nodeId) - 1);
+      // Not a name from a reading: the topic of a node would change under whoever is subscribed to it
+      if (meshNodes[i].name[0] && !meshNodes[i].readingName) strncpy(nodeId, meshNodes[i].name, sizeof(nodeId) - 1);
       break;
     }
   }
@@ -235,7 +238,9 @@ static void mqttConnect() {
   if (now - _mqttLastAttempt < _mqttRetryMs) return;
   _mqttLastAttempt = now;
   Serial.printf("[MQTT] Connecting to %s:%u...", settings().mqttBroker, settings().mqttPort);
-  String clientId = "mesh-" + String(MESH_HOSTNAME);
+  // With the MAC: the broker disconnects a client when another one comes in under the same name
+  String clientId = "mesh-" + String(MESH_HOSTNAME) + "-" + WiFi.macAddress();
+  clientId.replace(":", "");
   char availabilityTopic[96];
   snprintf(availabilityTopic, sizeof(availabilityTopic), "%s/%s/coordinator/availability", MESH_NETWORK, MESH_HOSTNAME);
   const char* user = settings().mqttUser[0] ? settings().mqttUser : nullptr;
@@ -259,6 +264,18 @@ static void mqttConnect() {
 AsyncWebServer server(80);
 UniversalMesh mesh;
 
+// {"name":"ulanzi-mesh","temp":25.5}: a v1 node announces its name only when it connects, so after a restart of the
+// coordinator its readings are the first to tell the name. False when there is no name in it.
+static bool nameFromReading(const uint8_t* payload, size_t len, char* name, size_t size) {
+  JsonDocument filter, doc;
+  filter["name"] = true;
+  if (deserializeJson(doc, (const char*)payload, len, DeserializationOption::Filter(filter))) return false;
+  const char* found = doc["name"] | "";
+  if (!found[0]) return false;
+  strlcpy(name, found, size);
+  return true;
+}
+
 // Called by the mesh library for v1 packets. These stay on ESP-NOW: only v2 packets go over LoRa.
 void onMeshMessage(MeshPacket* packet, uint8_t* senderMac) {
   lockMeshData();
@@ -272,8 +289,18 @@ void onMeshMessage(MeshPacket* packet, uint8_t* senderMac) {
         uint8_t nlen = packet->payloadLen < 31 ? packet->payloadLen : 31;
         memcpy(meshNodes[i].name, packet->payload, nlen);
         meshNodes[i].name[nlen] = '\0';
+        meshNodes[i].readingName = false;
         break;
       }
+    }
+  } else if (packet->type == MESH_TYPE_DATA && packet->appId == 0x01) {
+    for (int i = 0; i < MAX_NODES; i++) {
+      if (!meshNodes[i].active || memcmp(meshNodes[i].mac, packet->srcMac, 6) != 0) continue;
+      size_t len = packet->payloadLen < sizeof(packet->payload) ? packet->payloadLen : sizeof(packet->payload);
+      if (!meshNodes[i].name[0] && nameFromReading(packet->payload, len, meshNodes[i].name, sizeof(meshNodes[i].name))) {
+        meshNodes[i].readingName = true;
+      }
+      break;
     }
   }
   unlockMeshData();
@@ -316,6 +343,19 @@ static void setupMeshConfig() {
 // outside can write to the broker through channel 1 or 112. Packets from other Wijks arrive over LoRa.
 static void onMeshMessageV2(const MeshPacketV2* packet, const uint8_t* payload, size_t len, bool is112,
                             const uint8_t* senderMac) {
+  if (isHomeSearch(mesh, packet, len, HOME_SEARCH_ANSWER)) return;   // another coordinator with our Home key
+  if (isHomeSearch(mesh, packet, len, HOME_SEARCH_ASK)) {
+    const uint8_t local[6] = {0};
+    bool ok = mesh.sendV2Dial(mesh.channelAt(UM_WIJK_CHANNEL_SLOT).channelName, local, packet->srcMac,
+                              HOME_SEARCH_ANSWER, 0x00, payload, len);
+    char line[80], mac[18];
+    umMacToString(packet->srcMac, mac);
+    snprintf(line, sizeof(line), "[HOME] %s searches its coordinator: %s", mac, ok ? "answered" : "answer NOT SENT");
+    Serial.println(line);
+    addSerialLog(line);
+    return;
+  }
+
   int slot = mesh.findChannelSlotByHash(packet->channelHash);
   const char* channel = slot >= 0 ? mesh.channelAt(slot).channelName : "?";
   bool ownWijk = umMacIsZero(packet->originWijkMac) || umMacEqual(packet->originWijkMac, mesh.localMac());
@@ -558,13 +598,35 @@ static void setupWijkApi(AsyncWebServer& server) {
   });
 }
 
+static bool _usingWifi = false;   // no cable at startup, so we joined Wi-Fi
+
+// The cable can come up after we joined Wi-Fi: a slow switch, or plugged in later. With both connected, answers to the
+// cable's address leave over Wi-Fi and get lost, and Wi-Fi decides the mesh channel. So leave Wi-Fi then.
+static void loopCable() {
+  if (!_usingWifi || !isEthConnected()) return;
+  _usingWifi = false;
+  _mqtt.disconnect();                   // it runs over Wi-Fi; mqttConnect() connects again over the cable
+  WiFi.disconnect(false, false, 1000);  // radio stays on for ESP-NOW
+  esp_wifi_set_ps(WIFI_PS_NONE);
+  _meshChannel = loadMeshChannel();
+  mesh.transport().setChannel(_meshChannel);
+  uint8_t channel = 0;
+  wifi_second_chan_t second;
+  esp_wifi_get_channel(&channel, &second);
+  char line[96];
+  snprintf(line, sizeof(line), "[ETH] Cable is up (%s): left Wi-Fi, mesh on channel %u",
+           ETH.localIP().toString().c_str(), channel);
+  Serial.println(line);
+  addSerialLog(line);
+}
+
 static bool joinWifi(const char* ssid, const char* password) {
   if (!ssid[0]) return false;
   constexpr unsigned long WIFI_TIMEOUT_MS = 15000;
   Serial.printf("[WIFI] Connecting to %s\n", ssid);
   WiFi.begin(ssid, password);
   unsigned long start = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_TIMEOUT_MS) {
+  while (WiFi.status() != WL_CONNECTED && !isEthConnected() && millis() - start < WIFI_TIMEOUT_MS) {
     delay(300);
     Serial.print(".");
   }
@@ -590,10 +652,10 @@ void setup() {
   // --- ETH Elite: Ethernet first, WiFi fallback ---
   setupETH();
 
-  // Phase 1: wait up to 5s for a cable (link up)
+  // Phase 1: wait up to 20s for a cable (link up); some switches need more than 7s
   Serial.print("[ETH] Waiting for cable");
   unsigned long ethStart = millis();
-  while (!isEthLinkUp() && (millis() - ethStart) < 5000) {
+  while (!isEthLinkUp() && (millis() - ethStart) < 20000) {
     delay(500);
     Serial.print(".");
   }
@@ -620,8 +682,9 @@ void setup() {
     esp_wifi_set_channel(chan, WIFI_SECOND_CHAN_NONE);
   } else {
     Serial.println("[ETH] No link — falling back to WiFi...");
+    _usingWifi = true;
     const UMNodeConfig& cfg = settings();
-    if (!joinWifi(cfg.wifiSsid, cfg.wifiPass) && (strcmp(cfg.wifiSsid, WIFI_SSID) || strcmp(cfg.wifiPass, WIFI_PASS))) {
+    if (!joinWifi(cfg.wifiSsid, cfg.wifiPass) && !isEthConnected() && (strcmp(cfg.wifiSsid, WIFI_SSID) || strcmp(cfg.wifiPass, WIFI_PASS))) {
       // A typing mistake on the settings page must not make the board unreachable
       WiFi.disconnect();
       if (joinWifi(WIFI_SSID, WIFI_PASS)) {
@@ -770,6 +833,7 @@ void loop() {
   // During OTA: yield entirely to the OTA handler — no SPI/MQTT/mesh competition
   if (isOtaInProgress()) return;
 
+  loopCable();
   mqttConnect();
   _mqtt.loop();
   mqttDrain();
