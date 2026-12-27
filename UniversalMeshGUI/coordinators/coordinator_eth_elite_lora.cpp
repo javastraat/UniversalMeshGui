@@ -264,8 +264,8 @@ static void mqttConnect() {
 AsyncWebServer server(80);
 UniversalMesh mesh;
 
-// {"name":"ulanzi-mesh","temp":25.5}: a v1 node announces its name only when it connects, so after a restart of the
-// coordinator its readings are the first to tell the name. False when there is no name in it.
+// {"name":"ulanzi-mesh","temp":25.5}: a v1 node announces its name every 2 minutes, so after a restart of the
+// coordinator its readings are often the first to tell the name. False when there is no name in it.
 static bool nameFromReading(const uint8_t* payload, size_t len, char* name, size_t size) {
   JsonDocument filter, doc;
   filter["name"] = true;

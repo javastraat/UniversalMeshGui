@@ -2,6 +2,8 @@
 
 **UniversalMesh GUI** is a ready-to-flash firmware collection for coordinators and sensor nodes, built on top of the [UniversalMesh](https://github.com/johestephan/UniversalMesh) mesh networking library. It provides a full-stack solution: node firmware that auto-discovers the coordinator and sends sensor data over ESP-NOW, and a coordinator firmware that bridges the mesh to your network and serves a real-time web dashboard — all without writing any code.
 
+What changed: see the [changelog](CHANGELOG.md).
+
 ## Table of Contents
 
 - [Features](#features)
