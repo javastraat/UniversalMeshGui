@@ -1,5 +1,6 @@
 #include "web.h"
 #include "styles.h"
+#include "ui.h"
 #include "pwa_icon_192_png.h"
 #include "pwa_icon_512_png.h"
 #include "touch_icon_png.h"
@@ -142,6 +143,7 @@ static const char HTML[] PROGMEM = R"rawliteral(
 )rawliteral"
 WEB_CSS
 R"rawliteral(
+  <script src="/ui.js"></script>
 </head>
 <body>
   <nav class="navbar">
@@ -149,6 +151,7 @@ R"rawliteral(
     <div class="nav-actions">
       <button class="theme-btn" onclick="toggleTopology()" id="topo-btn" title="Toggle mesh topology map">&#x2B21;</button>
       <button class="theme-btn" onclick="toggleConsole()" id="console-btn" title="Toggle serial console">&gt;_</button>
+      <button class="theme-btn" onclick="location.href='/settings'" id="settings-btn" title="Settings" style="display:none">&#9881;</button>
       <button class="theme-btn" onclick="rebootDevice()" id="reboot-btn" title="Reboot coordinator" style="color:#dc3545">&#x21BA;</button>
       <button class="theme-btn" onclick="toggleTheme()" id="theme-btn" title="Toggle dark/light mode">&#x1F319;</button>
     </div>
@@ -247,7 +250,7 @@ R"rawliteral(
       <div class="action-buttons-vertical">
         <button id="msg-send-btn" onclick="sendMsg()" class="btn btn-primary">Send (App&nbsp;0x01)</button>
       </div>
-      <div id="msg-hint" class="muted" style="display:none;margin-top:6px;font-size:0.82em;text-align:center">Another Wijk can only read this if it has the same Home channel. Channel 1 is readable by everyone.</div>
+      <div id="msg-hint" class="muted" style="display:none;margin-top:6px;font-size:0.82em;text-align:center">Another Wijk can only read this if it has the same channel. Channel 1 is readable by everyone.</div>
       <div id="msg-status" style="margin-top:6px;font-size:0.85em;color:var(--sub);text-align:center"></div>
     </div>
     <div class="card" id="ota-card">
@@ -329,7 +332,7 @@ R"rawliteral(
   <script>
     async function rebootDevice(){
       const btn=document.getElementById('reboot-btn');
-      if(!confirm('Reboot the coordinator?')) return;
+      if(!await confirmModal('Reboot the coordinator?','','Reboot',true)) return;
       btn.textContent='…';btn.disabled=true;
       try{ await fetch('/api/reboot',{method:'POST'}); }catch(e){}
       btn.textContent='↺';btn.disabled=false;
@@ -350,13 +353,16 @@ R"rawliteral(
     // Channel menu: only on coordinators that can send v2. '' = the v1 way, for commands and old nodes
     let homeChannel_=null;
     function msgChannel(){return document.getElementById('msg-ch').value;}
-    function initMsgChannels(home){
-      if(homeChannel_===home) return;
-      homeChannel_=home;
+    let channelSig_='';
+    function initMsgChannels(home,own){
+      const sig=JSON.stringify([home,own]);
+      if(channelSig_===sig) return;
+      channelSig_=sig; homeChannel_=home;
       const sel=document.getElementById('msg-ch'), prev=sel.options.length?sel.value:null;
       sel.innerHTML='';
       const add=(v,t)=>{const o=document.createElement('option');o.value=v;o.textContent=t;sel.appendChild(o);};
       if(home) add(home,home+' (Home channel, private)');
+      own.forEach(c=>add(c,c+' (own channel)'));
       add('1','1 (public)'); add('112','112 (emergency)'); add('','v1: commands and old nodes');
       if(prev!==null&&[...sel.options].some(o=>o.value===prev)) sel.value=prev;
       document.getElementById('msg-ch-row').style.display='';
@@ -383,7 +389,7 @@ R"rawliteral(
     function msgChannelChanged(){
       const v1=!msgChannel();
       document.getElementById('msg-wijk-row').style.display=!v1&&msgChannel()!=='112'&&document.getElementById('msg-wijk').options.length>1?'':'none';
-      document.getElementById('msg-hint').style.display=msgWijk()&&msgChannel()===homeChannel_?'':'none';
+      document.getElementById('msg-hint').style.display=msgWijk()&&msgChannel()!=='1'?'':'none';
       const cmd=document.getElementById('msg-cmd'), text=document.getElementById('msg-text');
       document.getElementById('msg-cmd-row').style.display=v1?'':'none';
       if(!v1&&cmd.value){ cmd.value=''; applyMsgCmd(''); }
@@ -396,7 +402,7 @@ R"rawliteral(
       const btn=document.getElementById('msg-send-btn'), status=document.getElementById('msg-status');
       const show=(t,ok)=>{status.style.color=ok?'#28a745':'#dc3545';status.textContent=t;setTimeout(()=>{status.textContent='';status.style.color='var(--sub)';},4000);};
       if(new TextEncoder().encode(text).length>188){ show('Message too long',false); return; }
-      if(channel==='112'&&!confirm('Send this as an EMERGENCY message on channel 112?\n\n'+text)) return;
+      if(channel==='112'&&!await confirmModal('Send EMERGENCY message?','This goes to everyone in all Wijks, on channel 112:\n\n'+text,'Send 112',true)) return;
       btn.disabled=true;
       try{
         const body={channel,text};
@@ -539,8 +545,8 @@ R"rawliteral(
       if(d.mac&&d.name) wijkNames_[d.mac.toUpperCase()]=d.name;
       list.forEach(w=>{ if(w.name) wijkNames_[w.mac.toUpperCase()]=w.name; });
       document.getElementById('wijk-own').textContent='This Wijk: '+d.name+' \u00b7 '+d.clients+' client'+(d.clients===1?'':'s')+' \u00b7 cluster '+(d.cluster?'on':'off')
-        +' \u00b7 Home channel: '+(d.home||'not set')+' \u00b7 MQTT '+(d.mqtt?'connected':'not connected')
-        +(d.lora?' \u00b7 LoRa '+(d.lora.active?d.lora.mhz+' MHz, '+d.lora.rx+' received'+(d.lora.rssi?' (last '+d.lora.rssi+' dBm)':'')+', '+d.lora.tx+' sent, airtime '+d.lora.airtime_s+' of '+d.lora.budget_s+' s this hour':'not working'):'');
+        +' \u00b7 Home channel: '+(d.home||'not set')+' \u00b7 MQTT '+(d.mqtt?'connected':d.mqtt_on===false?'off':'not connected')
+        +(d.lora?' \u00b7 LoRa '+(d.lora.active?d.lora.mhz+' MHz, '+d.lora.rx+' received'+(d.lora.rssi?' (last '+d.lora.rssi+' dBm)':'')+', '+d.lora.tx+' sent, airtime '+d.lora.airtime_s+' of '+d.lora.budget_s+' s this hour':d.lora.on===false?'off':'not working'):'');
       document.getElementById('wijk-empty').style.display=list.length?'none':'';
       document.getElementById('wijk-table').style.display=list.length?'':'none';
       list.sort((a,b)=>a.hops-b.hops||(a.name||a.mac).localeCompare(b.name||b.mac));
@@ -558,7 +564,7 @@ R"rawliteral(
     }
     async function refreshWijks(){
       if(!_stCache.has_wijks) return;
-      try{ const d=await fetchJ('/api/wijks'); document.getElementById('wijk-card').style.display=''; renderWijks(d); if(d.send){ initMsgChannels(d.home); initMsgWijks(d); } }catch(e){}
+      try{ const d=await fetchJ('/api/wijks'); document.getElementById('wijk-card').style.display=''; renderWijks(d); if(d.send){ initMsgChannels(d.home,d.channels||[]); initMsgWijks(d); } }catch(e){}
     }
     async function discoverWijks(){
       const btn=document.getElementById('wijk-btn');
@@ -980,6 +986,7 @@ function fixCoord(){
           if(sel&&st.mesh_channel&&!meshChDirty) sel.value=st.mesh_channel;
         }
         _stCache=st;
+        if(st.has_settings) document.getElementById('settings-btn').style.display='';
         _ntpRef=st.ntp_synced?new Date(st.ntp_time.replace(' ','T')):null;
         document.getElementById('log-time-hdr').textContent='Time';
         coordMac_=st.esp_mac.toUpperCase();
@@ -1031,11 +1038,12 @@ function fixCoord(){
       const btn=reboot?document.getElementById('mesh-ch-reboot-btn'):document.getElementById('mesh-ch-btn');
       btn.textContent='...';btn.disabled=true;
       try{
-        await fetch('/api/mesh/channel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({channel:ch,reboot:reboot})});
+        const r=await fetch('/api/mesh/channel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({channel:ch,reboot:reboot})});
+        if(!r.ok) throw new Error();
         btn.textContent=reboot?'rebooting…':'saved!';
         meshChDirty=false;
-      }catch(e){btn.textContent='error';}
-      if(!reboot) setTimeout(()=>{btn.textContent='save';btn.disabled=false;},2000);
+      }catch(e){btn.textContent='error';reboot=false;}
+      if(!reboot) setTimeout(()=>{document.getElementById('mesh-ch-btn').textContent='Save';document.getElementById('mesh-ch-reboot-btn').textContent='Save & Reboot';btn.disabled=false;},2000);
     }
     let _consoleOpen=false,_consoleInterval=null;
     async function refreshConsole(){
@@ -1053,10 +1061,13 @@ function fixCoord(){
       if(_consoleOpen){refreshConsole();_consoleInterval=setInterval(refreshConsole,2000);}
       else{clearInterval(_consoleInterval);_consoleInterval=null;}
     }
-    function startOTA(){
+    async function startOTA(){
       const file=document.getElementById('ota-file').files[0];
-      if(!file){alert('Select a firmware .bin file first');return;}
-      if(!confirm('Flash '+file.name+' ('+Math.round(file.size/1024)+' KB)?\nThe device will reboot when done.')) return;
+      if(!file){infoModal('No file chosen','Select a firmware .bin file first.');return;}
+      if(!await confirmModal('Flash this firmware?',file.name+' ('+Math.round(file.size/1024)+' KB)\nThe coordinator restarts when it is done.','Flash',true)) return;
+      if(_stCache.has_settings){   // log in before the upload, not after it
+        try{ if(!(await fetch('/api/session')).ok) return; }catch(e){ infoModal('No answer','The coordinator does not answer. Try again.'); return; }
+      }
       const btn=document.getElementById('ota-btn');
       const prog=document.getElementById('ota-progress');
       const bar=document.getElementById('ota-bar');
@@ -1167,6 +1178,12 @@ void initWebDashboard(AsyncWebServer& server) {
     request->send(200, "text/html", HTML);
   });
 
+  server.on("/ui.js", HTTP_GET, [](AsyncWebServerRequest* request) {
+    AsyncWebServerResponse* response = request->beginResponse(200, "text/javascript", UI_JS);
+    response->addHeader("Cache-Control", "no-cache");
+    request->send(response);
+  });
+
   server.on("/api/status", HTTP_GET, [](AsyncWebServerRequest* request) {
     String json = "{";
     json += "\"chip\":\""       + String(ESP.getChipModel())        + "\",";
@@ -1198,7 +1215,7 @@ void initWebDashboard(AsyncWebServer& server) {
     json += "\"ntp_synced\":"       + String(isNtpSynced() ? "true" : "false") + ",";
     json += "\"ntp_time\":\""       + getNtpTimeStr() + "\",";
 #ifdef HAS_LORA
-    json += "\"has_lora\":true,\"has_wijks\":true";
+    json += "\"has_lora\":true,\"has_wijks\":true,\"has_settings\":true";
 #else
     json += "\"has_lora\":false";
 #endif

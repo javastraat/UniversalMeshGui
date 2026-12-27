@@ -69,11 +69,21 @@ String getNtpTimeStr() {
     return String(buf);
 }
 
+// Coordinators with a login give its password here, before setupETH(). While that is empty (no login chosen yet) there
+// are no network updates. Coordinators that never call this take them without a password, as before.
+static char          otaPassword[65]    = "";
+static volatile bool otaUsesPassword    = false;
+static volatile bool otaPasswordChanged = false;
+void setOtaPassword(const char* password) {
+    strlcpy(otaPassword, password, sizeof(otaPassword));
+    otaUsesPassword    = true;
+    otaPasswordChanged = true;
+}
+
 static void startOTA() {
-    if (otaStarted) return;
+    if (otaStarted || (otaUsesPassword && !otaPassword[0])) return;
     ArduinoOTA.setHostname(MESH_HOSTNAME);
-    // No OTA password — device is on a trusted local mesh network.
-    // Password-based auth causes espota.py version skew (SHA256 vs MD5 mismatch).
+    if (otaUsesPassword) ArduinoOTA.setPassword(otaPassword);
     ArduinoOTA.onStart([]() {
         otaActive = true;
         if (_otaBeginCb) _otaBeginCb();   // e.g. put LoRa radio in standby
@@ -107,8 +117,9 @@ static void startOTA() {
 
 static void startMDNS() {
     if (mdnsStarted) return;
-    // ArduinoOTA.begin() already calls MDNS.begin() internally;
-    // we just add our extra service records here.
+    // ArduinoOTA.begin() already calls MDNS.begin() internally; without it we have to.
+    // Then we just add our extra service records here.
+    if (!otaStarted) MDNS.begin(MESH_HOSTNAME);
     MDNS.addService("http", "tcp", 80);
     mdnsStarted = true;
     Serial.println("[mDNS] Started — universalmesh.local (http._tcp)");
@@ -189,6 +200,11 @@ void setupETH() {
 }
 
 void loopETH() {
+    if (otaPasswordChanged && !otaActive) {
+        otaPasswordChanged = false;
+        if (otaStarted) ArduinoOTA.setPassword(otaPassword);
+        else if (ethConnected || WiFi.status() == WL_CONNECTED) startOTA();
+    }
     if (otaStarted) ArduinoOTA.handle();
 }
 

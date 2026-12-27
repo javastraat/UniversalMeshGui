@@ -9,6 +9,10 @@
 #define MQTT_USER   ""             // Leave empty if no authentication
 #define MQTT_PASS   ""
 
+// Optional: login of the ETH Elite LoRa coordinator. Without it the first visitor chooses the password.
+// #define WEB_USER "admin"
+// #define WEB_PASS "AT LEAST 8 CHARACTERS"
+
 // Optional: position other Wijks see (leave out to report 0,0)
 // #define MESH_LATITUDE  52.00000f
 // #define MESH_LONGITUDE 5.00000f

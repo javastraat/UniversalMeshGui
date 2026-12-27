@@ -344,6 +344,11 @@ The `coordinator_eth_elite` / `coordinator_eth_elite_ota` builds add:
   {"channel": "1", "text": "Hello", "wijk": "AA:BB:CC:DD:EE:FF", "client": "AA:BB:CC:DD:EE:FF"}
   ```
   Without `wijk` it stays in your own Wijk, `FF:FF:FF:FF:FF:FF` means all Wijks. Without `client` it is for everyone there. Over MQTT, publish plain text or the same JSON to `{MESH_NETWORK}/{MESH_HOSTNAME}/lora/tx`; unless the JSON says otherwise it goes to all Wijks on the Home channel. Channel `112` is refused there.
+- **Login and settings (`coordinator_eth_elite_lora` builds)** — the first visit to the dashboard asks you to choose a password; until then nothing on the board can be read or changed over the network, so do it right after flashing. *Settings* (the gear) has the name, position, Wi-Fi, MQTT, LoRa, cluster and three channels of your own. The values in `secrets.h` are used until you save there.
+  - Scripts log in with `curl -u admin:password http://<ip>/api/status`.
+  - Network updates (port 3232) use the same password: `UM_OTA_PASS='password' pio run -e coordinator_eth_elite_lora_ota -t upload`.
+  - Forgotten password: hold the BOOT button for 10 seconds, then choose a new one.
+  - The board speaks plain HTTP: do not make it reachable from the internet.
 - **Coordinator status topic** — retained runtime status is published to:
   ```
   {MESH_NETWORK}/{MESH_HOSTNAME}/coordinator/status

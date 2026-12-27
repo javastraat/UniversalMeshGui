@@ -6,6 +6,7 @@
 #include "secrets.h"
 #include "UniversalMesh.h"
 #include "web/web.h"
+#include "settings.h"
 
 #ifndef MESH_HOSTNAME
   #define MESH_HOSTNAME "universalmesh"
@@ -228,17 +229,17 @@ static void mqttPublishCoordinatorData(bool force = false) {
 
 static void mqttConnect() {
   _mqttUp = _mqtt.connected();
-  if (_mqttUp) return;
+  if (_mqttUp || settings().standaloneCoordinator) return;   // the latter: MQTT is off
   if (!isEthConnected() && WiFi.status() != WL_CONNECTED) return;
   unsigned long now = millis();
   if (now - _mqttLastAttempt < _mqttRetryMs) return;
   _mqttLastAttempt = now;
-  Serial.printf("[MQTT] Connecting to %s:%d...", MQTT_BROKER, MQTT_PORT);
+  Serial.printf("[MQTT] Connecting to %s:%u...", settings().mqttBroker, settings().mqttPort);
   String clientId = "mesh-" + String(MESH_HOSTNAME);
   char availabilityTopic[96];
   snprintf(availabilityTopic, sizeof(availabilityTopic), "%s/%s/coordinator/availability", MESH_NETWORK, MESH_HOSTNAME);
-  const char* user = strlen(MQTT_USER) ? MQTT_USER : nullptr;
-  const char* pass = strlen(MQTT_PASS) ? MQTT_PASS : nullptr;
+  const char* user = settings().mqttUser[0] ? settings().mqttUser : nullptr;
+  const char* pass = settings().mqttPass[0] ? settings().mqttPass : nullptr;
   if (_mqtt.connect(clientId.c_str(), user, pass, availabilityTopic, 1, true, "offline")) {
     Serial.println(" OK");
     _mqttUp      = true;
@@ -296,44 +297,22 @@ void onMeshMessage(MeshPacket* packet, uint8_t* senderMac) {
 
 // --- PROTOCOL V2 ---
 static bool _homeChannelReady = false;
-
-// Name, position, channels and LoRa settings for the mesh library. Kept: LoRa starts with it after mesh.begin().
-static UMNodeConfig _meshCfg;
+static int  _mqttSlot = -1;          // channel that goes to MQTT, -1 = none
 
 static void setupMeshConfig() {
-  UMConfig::loadDefaults(_meshCfg);
-#if defined(MESH_LATITUDE) && defined(MESH_LONGITUDE)
-  _meshCfg.latitude  = MESH_LATITUDE;    // optional, from secrets.h
-  _meshCfg.longitude = MESH_LONGITUDE;
-#endif
-  // Home channel (slot 2) from secrets.h. Sensors need the same name, salt and key.
-#if defined(HOME_CHANNEL_NAME) && defined(HOME_CHANNEL_KEY)
-  #ifndef HOME_CHANNEL_SALT
-    #define HOME_CHANNEL_SALT ""
-  #endif
-  static_assert(sizeof(HOME_CHANNEL_NAME) > 1 && sizeof(HOME_CHANNEL_NAME) <= sizeof(UMChannelSlot::channelId),
-                "HOME_CHANNEL_NAME must be 1 to 23 characters");
-  static_assert(sizeof(HOME_CHANNEL_SALT) <= sizeof(UMChannelSlot::salt), "HOME_CHANNEL_SALT must be at most 31 characters");
-  // Without a key of its own the channel would use the key every UniversalMesh board knows
-  static_assert(sizeof(HOME_CHANNEL_KEY) > 16 && sizeof(HOME_CHANNEL_KEY) <= sizeof(UMChannelSlot::key),
-                "HOME_CHANNEL_KEY must be 16 to 32 characters");
-  UMChannelSlot& slot = _meshCfg.channels[UM_WIJK_CHANNEL_SLOT];
-  slot.enabled = true;
-  strlcpy(slot.channelId, HOME_CHANNEL_NAME, sizeof(slot.channelId));
-  strlcpy(slot.salt,      HOME_CHANNEL_SALT, sizeof(slot.salt));
-  strlcpy(slot.key,       HOME_CHANNEL_KEY,  sizeof(slot.key));
-#endif
-  mesh.configureFromConfig(_meshCfg);
-#if defined(HOME_CHANNEL_NAME) && defined(HOME_CHANNEL_KEY)
+  mesh.configureFromConfig(settings());
   _homeChannelReady = mesh.channelAt(UM_WIJK_CHANNEL_SLOT).valid;
-  Serial.printf("[HOME] Home channel '%s' %s\n", HOME_CHANNEL_NAME, _homeChannelReady ? "ready" : "FAILED");
-#else
-  Serial.println("[HOME] No Home channel in secrets.h - v2 packets stay off MQTT");
-#endif
+  // Only a channel with a key of its own: without one everybody could write to the broker
+  int slot = settings().mqttChannelSlot;
+  if (!settings().standaloneCoordinator && slot >= UM_WIJK_CHANNEL_SLOT && slot < UM_MAX_CHANNELS &&
+      mesh.channelAt(slot).valid && settings().channels[slot].key[0]) _mqttSlot = slot;
+  Serial.printf("[HOME] Home channel '%s', channel for MQTT '%s'\n",
+                _homeChannelReady ? mesh.channelAt(UM_WIJK_CHANNEL_SLOT).channelName : "none",
+                _mqttSlot >= 0 ? mesh.channelAt(_mqttSlot).channelName : "none");
 }
 
-// Called by the mesh library (from loop()) for v2 packets on a channel we can read: 1, 112 or the Home channel.
-// The library has checked the packet's authentication code by now. Only the Home channel goes to MQTT, so nobody
+// Called by the mesh library (from loop()) for v2 packets on a channel we can read: 1, 112 or one of our own.
+// The library has checked the packet's authentication code by now. Only one of our own goes to MQTT, so nobody
 // outside can write to the broker through channel 1 or 112. Packets from other Wijks arrive over LoRa.
 static void onMeshMessageV2(const MeshPacketV2* packet, const uint8_t* payload, size_t len, bool is112,
                             const uint8_t* senderMac) {
@@ -352,7 +331,7 @@ static void onMeshMessageV2(const MeshPacketV2* packet, const uint8_t* payload, 
   }
   logPacketV2(packet->payloadType, senderMac ? senderMac : packet->srcMac, packet->srcMac, packet->appId,
               payload, len, channel, ownWijk ? nullptr : packet->originWijkMac, is112);
-  if (_homeChannelReady && slot == UM_WIJK_CHANNEL_SLOT && !is112 &&
+  if (_mqttSlot >= 0 && slot == _mqttSlot && !is112 &&
       !umHasFlag(packet, UM_FLAG_UNENCRYPTED_HAM) && !umHasFlag(packet, UM_FLAG_PRIORITY_EMERGENCY)) {
     mqttEnqueueHome(packet, payload, len);
   }
@@ -533,9 +512,15 @@ static void setupWijkApi(AsyncWebServer& server) {
     doc["name"]    = mesh.nodeName();
     doc["cluster"] = mesh.isClusterModeEnabled();
     doc["home"]    = _homeChannelReady ? mesh.channelAt(UM_WIJK_CHANNEL_SLOT).channelName : "";
+    JsonArray own = doc["channels"].to<JsonArray>();   // our own extra channels, besides Home
+    for (int i = UM_WIJK_CHANNEL_SLOT + 1; i < UM_MAX_CHANNELS; i++) {
+      if (mesh.channelAt(i).valid) own.add(mesh.channelAt(i).channelName);
+    }
     doc["mqtt"]    = (bool)_mqttUp;
+    doc["mqtt_on"] = !settings().standaloneCoordinator;
     doc["send"]    = true;   // this coordinator has /api/send
     JsonObject lora = doc["lora"].to<JsonObject>();
+    lora["on"]     = settings().loraWtwEnabled;
     lora["active"] = mesh.isLoRaExActive();
     lora["mhz"]    = serialized(String(UM_LORA_FREQ_MHZ, 3));
     JsonArray arr = doc["wijks"].to<JsonArray>();
@@ -573,6 +558,20 @@ static void setupWijkApi(AsyncWebServer& server) {
   });
 }
 
+static bool joinWifi(const char* ssid, const char* password) {
+  if (!ssid[0]) return false;
+  constexpr unsigned long WIFI_TIMEOUT_MS = 15000;
+  Serial.printf("[WIFI] Connecting to %s\n", ssid);
+  WiFi.begin(ssid, password);
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_TIMEOUT_MS) {
+    delay(300);
+    Serial.print(".");
+  }
+  Serial.println();
+  return WiFi.status() == WL_CONNECTED;
+}
+
 void setup() {
   Serial.begin(115200);
   
@@ -581,6 +580,8 @@ void setup() {
   while (!Serial && (millis() - t) < 5000) { delay(10); }
 
   Serial.println("\n=== MESH MASTER BRIDGE INITIALIZING ===");
+
+  settingsLoad();
 
   WiFi.setHostname(MESH_HOSTNAME);
   WiFi.mode(WIFI_STA);
@@ -619,15 +620,15 @@ void setup() {
     esp_wifi_set_channel(chan, WIFI_SECOND_CHAN_NONE);
   } else {
     Serial.println("[ETH] No link — falling back to WiFi...");
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
-
-    constexpr unsigned long WIFI_TIMEOUT_MS = 15000;
-    unsigned long wifiStart = millis();
-    while (WiFi.status() != WL_CONNECTED && (millis() - wifiStart) < WIFI_TIMEOUT_MS) {
-      delay(300);
-      Serial.print(".");
+    const UMNodeConfig& cfg = settings();
+    if (!joinWifi(cfg.wifiSsid, cfg.wifiPass) && (strcmp(cfg.wifiSsid, WIFI_SSID) || strcmp(cfg.wifiPass, WIFI_PASS))) {
+      // A typing mistake on the settings page must not make the board unreachable
+      WiFi.disconnect();
+      if (joinWifi(WIFI_SSID, WIFI_PASS)) {
+        settingsWifiFallback();
+        addSerialLog("[WIFI] Saved Wi-Fi does not work, using the one in the firmware");
+      }
     }
-    Serial.println();
 
     if (WiFi.status() == WL_CONNECTED) {
       esp_wifi_set_ps(WIFI_PS_NONE);
@@ -639,7 +640,7 @@ void setup() {
   }
 
   // --- MQTT ---
-  _mqtt.setServer(MQTT_BROKER, MQTT_PORT);
+  _mqtt.setServer(settings().mqttBroker, settings().mqttPort);
   _mqtt.setBufferSize(640);               // topic + largest payload; the default 256 is too small for both
   _mqttNetClient.setConnectionTimeout(2000);
   _mqtt.setSocketTimeout(1);  // 1s max — fast enough to recover, short enough not to stall loop()
@@ -656,15 +657,17 @@ void setup() {
     snprintf(meshMsg, sizeof(meshMsg), "[MESH] Online on channel %d", chan);
     addSerialLog(meshMsg);
     // LoRa link to other Wijks. Without it the library goes on as a plain coordinator.
-    bool loraOk = mesh.enableLoRaEx(_meshCfg);
+    bool loraOk = mesh.enableLoRaEx(settings());
     snprintf(meshMsg, sizeof(meshMsg), "[LORA] %.3f MHz SF%d BW%.1f %s", UM_LORA_FREQ_MHZ, UM_LORA_SF, UM_LORA_BW_KHZ,
-             loraOk ? "ready" : "FAILED - this Wijk only");
+             loraOk ? "ready" : settings().loraWtwEnabled ? "FAILED - this Wijk only" : "off");
     Serial.println(meshMsg);
     addSerialLog(meshMsg);
   } else {
     Serial.println("[ERROR] Mesh Initialization Failed!");
     addSerialLog("[ERROR] Mesh init failed!");
   }
+
+  setupSettingsWeb(server);   // first: the login has to stand in front of all other routes
 
   // 3. Setup REST API Endpoint for Injecting Packets
   server.on("/api/tx", HTTP_POST,
@@ -762,6 +765,7 @@ void setup() {
 
 void loop() {
   loopETH();  // always — this is where ArduinoOTA.handle() lives
+  loopSettings();
 
   // During OTA: yield entirely to the OTA handler — no SPI/MQTT/mesh competition
   if (isOtaInProgress()) return;
@@ -770,6 +774,7 @@ void loop() {
   _mqtt.loop();
   mqttDrain();
   mqttPublishCoordinatorData();
+  mesh.setMqttOnline(_mqttUp);   // cluster peers want to know
   // Let the mesh library do its background work
   mesh.update();
   loopWijks();
