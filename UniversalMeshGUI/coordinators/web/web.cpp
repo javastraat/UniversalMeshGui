@@ -46,6 +46,10 @@ struct PacketLog {
   uint8_t       appId;
   char          payload[65];
   unsigned long ts;
+  uint8_t       ver;        // protocol version: 1 or 2 (the fields below are v2 only)
+  bool          emergency;  // channel 112
+  char          channel[12];
+  char          wijk[18];   // Wijk the packet came from, empty = this Wijk
 };
 
 #ifdef BOARD_HAS_PSRAM
@@ -61,6 +65,10 @@ void logPacket(uint8_t type, uint8_t* senderMac, uint8_t* origSrcMac, uint8_t ap
   p.type  = type;
   p.appId = appId;
   p.ts    = millis();
+  p.ver   = 1;
+  p.emergency  = false;
+  p.channel[0] = '\0';
+  p.wijk[0]    = '\0';
   snprintf(p.src, sizeof(p.src), "%02X:%02X:%02X:%02X:%02X:%02X",
            senderMac[0], senderMac[1], senderMac[2], senderMac[3], senderMac[4], senderMac[5]);
   snprintf(p.origSrc, sizeof(p.origSrc), "%02X:%02X:%02X:%02X:%02X:%02X",
@@ -70,6 +78,25 @@ void logPacket(uint8_t type, uint8_t* senderMac, uint8_t* origSrcMac, uint8_t ap
   p.payload[len] = '\0';
   _logHead = (_logHead + 1) % LOG_SIZE;
   if (_logCount < LOG_SIZE) _logCount++;
+}
+
+void logPacketV2(uint8_t payloadType, const uint8_t* senderMac, const uint8_t* origSrcMac, uint8_t appId,
+                 const uint8_t* payload, size_t payloadLen, const char* channel, const uint8_t* wijkMac, bool emergency) {
+  PacketLog& p = _log[_logHead];   // logPacket() below fills this entry and moves the head
+  uint8_t len = payloadLen < 200 ? (uint8_t)payloadLen : 200;
+  if (payloadType == 0x02) {       // binary sensor data: show as hex
+    char hex[65] = {0};
+    for (uint8_t i = 0; i < len && i < 32; i++) snprintf(hex + i * 2, 3, "%02X", payload[i]);
+    logPacket(payloadType, const_cast<uint8_t*>(senderMac), const_cast<uint8_t*>(origSrcMac), appId,
+              (const uint8_t*)hex, (uint8_t)strlen(hex));
+  } else {
+    logPacket(payloadType, const_cast<uint8_t*>(senderMac), const_cast<uint8_t*>(origSrcMac), appId, payload, len);
+  }
+  p.ver       = 2;
+  p.emergency = emergency;
+  snprintf(p.channel, sizeof(p.channel), "%s", channel ? channel : "");
+  if (wijkMac) snprintf(p.wijk, sizeof(p.wijk), "%02X:%02X:%02X:%02X:%02X:%02X",
+                        wijkMac[0], wijkMac[1], wijkMac[2], wijkMac[3], wijkMac[4], wijkMac[5]);
 }
 
 // --- OTA PSRAM buffer (filled during upload, flashed after TCP transfer is done) ---
@@ -260,6 +287,20 @@ R"rawliteral(
       </div>
       <div id="lora-status" style="margin-top:6px;font-size:0.85em;color:var(--sub);text-align:center"></div>
     </div>
+  <div class="card" id="wijk-card" style="display:none;grid-column:1/-1">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <h2 style="margin-bottom:0">Known Wijks</h2>
+      <button id="wijk-btn" onclick="discoverWijks()" class="btn btn-primary">Discover</button>
+    </div>
+    <div class="sub" id="wijk-own" style="margin:0 0 6px"></div>
+    <div id="wijk-empty" class="empty">No Wijks heard yet</div>
+    <div style="overflow-x:auto">
+    <table id="wijk-table" style="display:none;min-width:560px">
+      <thead><tr><th>Wijk</th><th>Role</th><th>Route</th><th>Clients</th><th>RSSI</th><th>Position</th><th style="text-align:right">Seen</th></tr></thead>
+      <tbody id="wijk-body"></tbody>
+    </table>
+    </div>
+  </div>
   <div class="card" style="grid-column:1/-1">
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
       <h2 style="margin-bottom:0">Live Packet Log</h2>
@@ -387,6 +428,8 @@ R"rawliteral(
       const t=localStorage.getItem('theme')||'dark';
       document.getElementById('theme-btn').textContent=t==='dark'?'🌙':'☀️';
     })();
+    // Names and messages arrive over the air: always escape them before they go into HTML
+    function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
     const PAGE_SIZE=10;
     let logPage_=0;
     let logPackets_=[];
@@ -457,7 +500,7 @@ R"rawliteral(
       });
       others.forEach(n=>{
         const dot='<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:'+(n.last_seen_seconds_ago<=120?'#3fb950':'#f85149')+';margin-right:6px;flex-shrink:0"></span>';
-        const nameHtml=n.name?'<span style="color:#58a6ff;font-weight:bold">'+n.name+'</span>':n.mac;
+        const nameHtml=n.name?'<span style="color:#58a6ff;font-weight:bold">'+esc(n.name)+'</span>':n.mac;
         const macHtml=n.name?'<div style="font-size:0.82em;color:var(--muted);margin-top:1px">'+n.mac+'</div>':'';
         let badgeHtml='';
         if(n.transport==='lora_868'||n.transport==='lora_2400'){
@@ -465,13 +508,48 @@ R"rawliteral(
           const signal=n.rssi_dbm!==undefined?' &middot; '+n.rssi_dbm+'dBm '+n.snr_db+'dB':'';
           badgeHtml='<div style="margin-top:3px"><span style="background:#1f4a6e;color:#58a6ff;border-radius:4px;padding:1px 6px;font-size:0.78em;white-space:nowrap">LoRa '+freq+signal+'</span></div>';
         } else {
-          badgeHtml='<div style="margin-top:3px"><span style="background:#1a3a2a;color:#3fb950;border-radius:4px;padding:1px 6px;font-size:0.78em;white-space:nowrap">ESP-NOW</span></div>';
+          badgeHtml='<div style="margin-top:3px"><span style="background:#1a3a2a;color:#3fb950;border-radius:4px;padding:1px 6px;font-size:0.78em;white-space:nowrap">ESP-NOW'+(n.proto===2?' v2':'')+'</span></div>';
         }
         nb.innerHTML+='<tr>'
           +'<td><div style="display:flex;align-items:flex-start">'+dot+'<div>'+nameHtml+macHtml+badgeHtml+'</div></div></td>'
           +'<td style="text-align:right;white-space:nowrap;vertical-align:top;padding-top:2px;font-size:0.9em">'+n.last_seen_seconds_ago+'s ago</td>'
           +'</tr>';
       });
+    }
+    const V2_TYPES={0x01:'SENSOR',0x02:'BINARY',0x03:'CHAT',0x0F:'112',0x10:'112 BIO',0x20:'HAM'};
+    const WIJK_ROLES={0:'-',1:'Coordinator',2:'WTW Gateway',3:'WTW Repeater'};
+    let wijkNames_={};
+    function renderWijks(d){
+      const list=d.wijks||[];
+      wijkNames_={};
+      if(d.mac&&d.name) wijkNames_[d.mac.toUpperCase()]=d.name;
+      list.forEach(w=>{ if(w.name) wijkNames_[w.mac.toUpperCase()]=w.name; });
+      document.getElementById('wijk-own').textContent='This Wijk: '+d.name+' \u00b7 '+d.clients+' client'+(d.clients===1?'':'s')+' \u00b7 cluster '+(d.cluster?'on':'off');
+      document.getElementById('wijk-empty').style.display=list.length?'none':'';
+      document.getElementById('wijk-table').style.display=list.length?'':'none';
+      list.sort((a,b)=>a.hops-b.hops||(a.name||a.mac).localeCompare(b.name||b.mac));
+      document.getElementById('wijk-body').innerHTML=list.map(w=>{
+        // Wijks announce themselves every 5 minutes; after 12 without news the library calls the route stale
+        const dot='<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:'+(w.age_s<720?'#3fb950':'#f85149')+';margin-right:6px"></span>';
+        const band={1:' 433',2:' 868'}[w.band]||'';
+        const route=w.hops<=1?'direct':w.hops+' hops via '+esc(wijkNames_[w.via.toUpperCase()]||w.via);
+        const pos=(w.lat||w.lon)?w.lat.toFixed(5)+', '+w.lon.toFixed(5):'-';
+        return '<tr><td>'+dot+'<span style="color:#58a6ff;font-weight:bold">'+esc(w.name||w.mac)+'</span><div class="muted" style="font-size:0.82em">'+w.mac+'</div></td>'
+          +'<td>'+(WIJK_ROLES[w.role]||'?')+band+'</td><td>'+route+'</td>'
+          +'<td>'+(w.hops<=1?w.clients:'-')+'</td><td>'+(w.hops<=1&&w.rssi?w.rssi+' dBm':'-')+'</td><td>'+pos+'</td>'
+          +'<td style="text-align:right;white-space:nowrap">'+fmtUptime(w.age_s*1000)+' ago</td></tr>';
+      }).join('');
+    }
+    async function refreshWijks(){
+      if(!_stCache.has_wijks) return;
+      try{ const d=await fetchJ('/api/wijks'); document.getElementById('wijk-card').style.display=''; renderWijks(d); }catch(e){}
+    }
+    async function discoverWijks(){
+      const btn=document.getElementById('wijk-btn');
+      btn.disabled=true; btn.textContent='...';
+      try{ const r=await fetch('/api/wijks/discover',{method:'POST'}); btn.textContent=r.ok?'sent!':'wait'; }catch(e){ btn.textContent='error'; }
+      setTimeout(refreshWijks,3000);
+      setTimeout(()=>{btn.textContent='Discover';btn.disabled=false;},5000);
     }
     function filteredLog(){
       const mac=((document.getElementById('log-filter')||{}).value||'').toUpperCase();
@@ -505,23 +583,28 @@ R"rawliteral(
         const srcHop=(p.src||'').toUpperCase();
         const srcOrig=(p.origSrc||p.src||'').toUpperCase();
         const relayed=!!p.origSrc&&srcHop!==srcOrig;
-        const coordinatorPong=(p.type===0x13&&p.appId===0xFF);
-        const rowClass=coordinatorPong?'coordinator-pong':(relayed?'relayed':'');
+        const coordinatorPong=(p.v!==2&&p.type===0x13&&p.appId===0xFF);
+        const rowClass=p.em?'emergency':coordinatorPong?'coordinator-pong':(relayed?'relayed':'');
         const fromMac=(p.origSrc||p.src)||'';
         const fromKey=fromMac.toUpperCase();
-        const fromName=(fromKey===coordMac_?'[coordinator]':(nodeNames_[fromKey]||fromMac));
-        const viaName=(nodeNames_[srcHop]||p.src||'');
-        const fromCell=fromName+(relayed?(' <span class="muted">via '+viaName+'</span>'):'');
+        const fromName=(fromKey===coordMac_?'[coordinator]':(nodeNames_[fromKey]||wijkNames_[fromKey]||fromMac));
+        const viaName=(nodeNames_[srcHop]||wijkNames_[srcHop]||p.src||'');
+        const isV2=p.v===2;
+        const wijkKey=(p.wijk||'').toUpperCase();
+        const wijkHtml=(isV2&&wijkKey&&wijkKey!==fromKey)?(' <span class="muted">@ '+esc(wijkNames_[wijkKey]||p.wijk)+'</span>'):'';
+        const fromCell=esc(fromName)+wijkHtml+(relayed?(' <span class="muted">via '+esc(viaName)+'</span>'):'');
         const payloadCell=(
-          p.appId===0x06 ? ('[announce] '+p.payload) :
-          p.appId===0x05 ? ('[heartbeat] '+(nodeNames_[srcOrig]||nodeNames_[srcHop]||p.origSrc||p.src)) :
+          isV2 ? esc(p.payload) :
+          p.appId===0x06 ? ('[announce] '+esc(p.payload)) :
+          p.appId===0x05 ? ('[heartbeat] '+esc(nodeNames_[srcOrig]||nodeNames_[srcHop]||p.origSrc||p.src)) :
           ((p.type===0x12||p.type===0x13)&&(p.appId===0x00||p.appId===0xFF)) ?
             ((p.type===0x12?'[discovery ping]':(p.appId===0xFF?'[coordinator pong]':'[discovery pong]'))
-              +(relayed?' <span class="muted">via '+viaName+'</span>':'')) :
-          p.payload
+              +(relayed?' <span class="muted">via '+esc(viaName)+'</span>':'')) :
+          esc(p.payload)
         );
         lb.innerHTML+='<tr'+(rowClass?(' class="'+rowClass+'"'):'')+'>'
-          +'<td><span class="tag">'+({0x12:'PING',0x13:'PONG',0x15:'DATA'}[p.type]||'0x'+p.type.toString(16).padStart(2,'0'))+'</span></td>'
+          +'<td><span class="tag">'+(p.em?'112':((isV2&&V2_TYPES[p.type])||{0x12:'PING',0x13:'PONG',0x15:'DATA'}[p.type]||'0x'+p.type.toString(16).padStart(2,'0')))+'</span>'
+            +(isV2?' <span class="muted" style="font-size:0.82em">v2 ch '+esc(p.ch||'?')+'</span>':'')+'</td>'
           +'<td>'+fromCell+'</td>'
           +'<td>0x'+p.appId.toString(16).padStart(2,'0')+'</td>'
           +'<td>'+payloadCell+'</td>'
@@ -712,13 +795,13 @@ function fixCoord(){
       const div=document.getElementById('topo-info');
       if(!_topoSel){div.innerHTML='';return;}
       const n=_topoSel;
-      let h='<strong style="color:'+(n.isCoord?'#58a6ff':'#3fb950')+'">'+n.name+'</strong>';
+      let h='<strong style="color:'+(n.isCoord?'#58a6ff':'#3fb950')+'">'+esc(n.name)+'</strong>';
       h+=' &nbsp;<span style="font-size:0.85em;color:var(--sub)">'+n.id+'</span><br>';
       if(n.isCoord && _stCache.chip){
         h+=_stCache.chip+' &middot; '+_stCache.cores+' cores &middot; '+_stCache.cpu_mhz+' MHz<br>';
         h+='Heap: '+fmtBytes(_stCache.free_heap)+' &middot; Up: '+fmtUptime(_stCache.uptime_ms)+'<br>';
         if(_stCache.wifi_connected && _stCache.ip)
-          h+='IP: '+_stCache.ip+' &middot; SSID: '+(_stCache.ssid||'-');
+          h+='IP: '+_stCache.ip+' &middot; SSID: '+esc(_stCache.ssid||'-');
         else
           h+='MAC: '+(_stCache.esp_mac||'-')+' &middot; Ch: '+(_stCache.channel||'-');
       } else {
@@ -726,7 +809,7 @@ function fixCoord(){
         if(pkts.length){
           h+='Last seen: '+pkts[0].age_s+'s ago<br>';
           const data=pkts.filter(p=>p.appId===1&&p.payload&&p.origSrc.toUpperCase()===n.id);
-          if(data.length) h+='Last payload: <span style="color:var(--sub)">'+data[0].payload+'</span>';
+          if(data.length) h+='Last payload: <span style="color:var(--sub)">'+esc(data[0].payload)+'</span>';
         } else { h+='No packets in log yet'; }
       }
       div.innerHTML=h;
@@ -745,7 +828,7 @@ function fixCoord(){
       const addNode=mac=>{
         mac=mac.toUpperCase();
         if(!_topoMap.has(mac)){
-          const n={id:mac,name:mac===coord?'coordinator':(nodeNames_[mac]||mac.slice(-5)),
+          const n={id:mac,name:mac===coord?'coordinator':(nodeNames_[mac]||wijkNames_[mac]||mac.slice(-5)),
             isCoord:mac===coord,x:cv.width/2+(Math.random()-.5)*220,y:cv.height/2+(Math.random()-.5)*180,vx:0,vy:0};
           _topoMap.set(mac,n); _topoNodes.push(n);
         } else { const n=_topoMap.get(mac); if(nodeNames_[mac]) n.name=nodeNames_[mac]; }
@@ -1014,11 +1097,22 @@ function fixCoord(){
     }
     // Self-scheduling: next call only fires after previous completes — no pileup
     (async function loopFast(){ await refreshFast(); setTimeout(loopFast, 1000); })();
-    (async function loopSlow(){ await refreshSlow(); setTimeout(loopSlow, 15000); })();
+    (async function loopSlow(){ await refreshSlow(); await refreshWijks(); setTimeout(loopSlow, 15000); })();
   </script>
 </body>
 </html>
 )rawliteral";
+
+// Appends text to a JSON string value, escaping what JSON does not allow
+static void appendJsonEscaped(String& json, const char* text) {
+  for (const char* c = text; *c; c++) {
+    uint8_t b = (uint8_t)*c;
+    if      (b == '"')  json += "\\\"";
+    else if (b == '\\') json += "\\\\";
+    else if (b < 0x20)  { char esc[7]; snprintf(esc, sizeof(esc), "\\u%04x", b); json += esc; }
+    else                json += *c;
+  }
+}
 
 // --- Shared log builder (used by /api/log and /api/fast) ---
 String getLogJson() {
@@ -1036,14 +1130,14 @@ String getLogJson() {
     json += "\"origSrc\":\""; json += p.origSrc; json += "\",";
     json += "\"appId\":";  json += p.appId;  json += ",";
     json += "\"payload\":\"";
-    for (const char* c = p.payload; *c; c++) {
-      uint8_t b = (uint8_t)*c;
-      if      (b == '"')  json += "\\\"";
-      else if (b == '\\') json += "\\\\";
-      else if (b < 0x20)  { char esc[7]; snprintf(esc, sizeof(esc), "\\u%04x", b); json += esc; }
-      else                json += *c;
+    appendJsonEscaped(json, p.payload);
+    json += "\",\"age_s\":"; json += (millis() - p.ts) / 1000;
+    if (p.ver == 2) {
+      json += ",\"v\":2,\"ch\":\""; appendJsonEscaped(json, p.channel);
+      json += "\",\"wijk\":\"";     json += p.wijk; json += "\"";
+      if (p.emergency) json += ",\"em\":true";
     }
-    json += "\",\"age_s\":"; json += (millis() - p.ts) / 1000; json += "}";
+    json += "}";
   }
   json += "]}";
   return json;
@@ -1088,7 +1182,7 @@ void initWebDashboard(AsyncWebServer& server) {
     json += "\"ntp_synced\":"       + String(isNtpSynced() ? "true" : "false") + ",";
     json += "\"ntp_time\":\""       + getNtpTimeStr() + "\",";
 #ifdef HAS_LORA
-    json += "\"has_lora\":true";
+    json += "\"has_lora\":true,\"has_wijks\":true";
 #else
     json += "\"has_lora\":false";
 #endif

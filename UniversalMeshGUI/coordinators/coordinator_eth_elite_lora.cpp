@@ -260,6 +260,7 @@ struct KnownNode {
   Transport     transport;   // which radio this node was last heard on
   float         loraRssi;    // last LoRa RSSI in dBm (0 for ESP-NOW nodes)
   float         loraSNR;     // last LoRa SNR in dB   (0 for ESP-NOW nodes)
+  bool          v2;          // node speaks protocol v2
 };
 KnownNode meshNodes[MAX_NODES];
 
@@ -506,6 +507,134 @@ static void onLoRaMessage(MeshPacket* packet, uint8_t* senderMac) {
   handleIncomingPacket(packet, senderMac, true);
 }
 
+// --- PROTOCOL V2 ---
+// Called by the mesh library (from loop()) for v2 packets on a channel we can read: 1, 112 or a configured one.
+// Dashboard only: v2 packets are not sent on to MQTT or LoRa.
+static void onMeshMessageV2(const MeshPacketV2* packet, const uint8_t* payload, size_t len, bool is112,
+                            const uint8_t* senderMac) {
+  int slot = mesh.findChannelSlotByHash(packet->channelHash);
+  const char* channel = slot >= 0 ? mesh.channelAt(slot).channelName : "?";
+  bool ownWijk = umMacIsZero(packet->originWijkMac) || umMacEqual(packet->originWijkMac, mesh.localMac());
+  // A Wijk's own messages have its MAC as source: those belong in the Wijk list, not in the node table
+  bool isNode = ownWijk && !mesh.wijkDirectory().find(packet->srcMac);
+
+  lockMeshData();
+  if (isNode) {
+    updateNodeTable(const_cast<uint8_t*>(packet->srcMac));
+    for (int i = 0; i < MAX_NODES; i++) {
+      if (meshNodes[i].active && umMacEqual(meshNodes[i].mac, packet->srcMac)) meshNodes[i].v2 = true;
+    }
+  }
+  logPacketV2(packet->payloadType, senderMac ? senderMac : packet->srcMac, packet->srcMac, packet->appId,
+              payload, len, channel, ownWijk ? nullptr : packet->originWijkMac, is112);
+  unlockMeshData();
+
+  char logMsg[256];
+  snprintf(logMsg, sizeof(logMsg), "[V2 RX]%s ch=%s type=0x%02X src=%02X:%02X:%02X:%02X:%02X:%02X appId=0x%02X payload=%.*s",
+           is112 ? " *112*" : "", channel, packet->payloadType,
+           packet->srcMac[0], packet->srcMac[1], packet->srcMac[2],
+           packet->srcMac[3], packet->srcMac[4], packet->srcMac[5],
+           packet->appId, packet->payloadType == UM_PAYLOAD_SENSOR_BINARY ? 0 : (int)len, (const char*)payload);
+  Serial.println(logMsg);
+  addSerialLog(logMsg);
+}
+
+// The library changes its Wijk and client lists from loop(); the web server runs in another task.
+// So loop() copies them once a second and the web server only reads the copy.
+static UMWijkEntry   _wijkSnap[WijkDirectory::CAPACITY];
+static size_t        _wijkSnapCount = 0;
+static size_t        _v2ClientCount = 0;
+static volatile bool _wijkDiscoverRequested = false;
+
+static void loopWijks() {
+  static unsigned long lastSync = 0;
+  if (_wijkDiscoverRequested) {
+    _wijkDiscoverRequested = false;
+    mesh.triggerWijkDiscovery();
+  }
+  if (millis() - lastSync < 1000) return;
+  lastSync = millis();
+
+  lockMeshData();
+  _wijkSnapCount = 0;
+  for (size_t i = 0; i < WijkDirectory::CAPACITY; i++) {
+    const UMWijkEntry* e = mesh.wijkDirectory().at(i);
+    if (e && e->valid) _wijkSnap[_wijkSnapCount++] = *e;
+  }
+  // Registered v2 clients: put them in the node table under the name they registered with
+  _v2ClientCount = mesh.clientDirectory().count();
+  for (size_t i = 0; i < ClientDirectory::CAPACITY; i++) {
+    const UMClientEntry* c = mesh.clientDirectory().at(i);
+    if (!c || !c->valid || c->isRoaming) continue;
+    KnownNode* node = nullptr;
+    for (int n = 0; n < MAX_NODES; n++) {
+      if (meshNodes[n].active && umMacEqual(meshNodes[n].mac, c->clientMac)) node = &meshNodes[n];
+    }
+    if (!node) {
+      updateNodeTable(const_cast<uint8_t*>(c->clientMac));
+      for (int n = 0; n < MAX_NODES; n++) {
+        if (meshNodes[n].active && umMacEqual(meshNodes[n].mac, c->clientMac)) node = &meshNodes[n];
+      }
+      if (!node) continue;   // table full
+      node->lastSeen = c->lastSeenMs;
+    }
+    node->v2 = true;
+    if ((int32_t)(c->lastSeenMs - node->lastSeen) > 0) node->lastSeen = c->lastSeenMs;
+    if (c->nodeName[0]) snprintf(node->name, sizeof(node->name), "%.*s", (int)sizeof(c->nodeName), c->nodeName);
+  }
+  unlockMeshData();
+}
+
+static void setupWijkApi(AsyncWebServer& server) {
+  // Registered before /api/wijks: that handler also matches everything below its own path
+  server.on("/api/wijks/discover", HTTP_POST, [](AsyncWebServerRequest *request) {
+    static unsigned long last = 0;
+    if (last && millis() - last < 5000) {   // every Wijk in range answers: do not let a busy page flood the air
+      request->send(429, "application/json", "{\"status\":\"too_soon\"}");
+      return;
+    }
+    last = millis();
+    _wijkDiscoverRequested = true;
+    request->send(200, "application/json", "{\"status\":\"discovery_initiated\"}");
+  });
+
+  server.on("/api/wijks", HTTP_GET, [](AsyncWebServerRequest *request) {
+    JsonDocument doc;
+    char mac[18];
+    umMacToString(mesh.localMac(), mac);
+    doc["mac"]     = mac;
+    doc["name"]    = mesh.nodeName();
+    doc["cluster"] = mesh.isClusterModeEnabled();
+    JsonArray arr = doc["wijks"].to<JsonArray>();
+    lockMeshData();
+    doc["clients"] = _v2ClientCount;
+    unsigned long now = millis();
+    for (size_t i = 0; i < _wijkSnapCount; i++) {
+      const UMWijkEntry& e = _wijkSnap[i];
+      JsonObject o = arr.add<JsonObject>();
+      char name[sizeof(e.wijkName) + 1];
+      snprintf(name, sizeof(name), "%.*s", (int)sizeof(e.wijkName), e.wijkName);
+      umMacToString(e.wijkMac, mac);
+      o["mac"]     = mac;
+      o["name"]    = name;
+      umMacToString(e.nextHopMac, mac);
+      o["via"]     = mac;
+      o["role"]    = e.role;
+      o["band"]    = e.loraBand;
+      o["hops"]    = e.hops;
+      o["clients"] = e.clientCount;
+      o["rssi"]    = e.rssi;
+      o["lat"]     = serialized(String(e.latE7 / 1e7, 5));
+      o["lon"]     = serialized(String(e.lonE7 / 1e7, 5));
+      o["age_s"]   = (now - e.lastSeenMs) / 1000;
+    }
+    unlockMeshData();
+    String out;
+    serializeJson(doc, out);
+    request->send(200, "application/json", out);
+  });
+}
+
 void setup() {
   Serial.begin(115200);
   
@@ -586,6 +715,7 @@ void setup() {
   if (mesh.begin(chan, MESH_COORDINATOR)) {
     Serial.println("[SYSTEM] Universal Mesh Online.");
     mesh.onReceive(onMeshMessage);
+    mesh.onReceiveV2(onMeshMessageV2);
     char meshMsg[64];
     snprintf(meshMsg, sizeof(meshMsg), "[MESH] Online on channel %d", chan);
     addSerialLog(meshMsg);
@@ -691,6 +821,7 @@ void setup() {
       o["mac"] = macStr;
       o["last_seen_seconds_ago"] = (now - snap[i].lastSeen) / 1000;
       if (snap[i].name[0]) o["name"] = snap[i].name;
+      if (snap[i].v2) o["proto"] = 2;
       o["transport"] = snap[i].transport == TRANSPORT_LORA_868  ? "lora_868"  :
                        snap[i].transport == TRANSPORT_LORA_2400 ? "lora_2400" : "espnow";
       if (snap[i].transport == TRANSPORT_LORA_868 || snap[i].transport == TRANSPORT_LORA_2400) {
@@ -751,6 +882,7 @@ void setup() {
   );
 #endif
 
+  setupWijkApi(server);
   initWebDashboard(server);
   server.begin();
   Serial.println("[SYSTEM] REST API Gateway Ready.");
@@ -773,6 +905,7 @@ void loop() {
   mqttPublishCoordinatorData();
   // Let the mesh library do its background work
   mesh.update();
+  loopWijks();
 
   // Temporary USB Serial Bypass for testing
   if (Serial.available()) {
