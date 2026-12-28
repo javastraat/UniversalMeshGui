@@ -3,6 +3,14 @@
 All important changes in UniversalMesh GUI, newest first. There are no version numbers yet, so the changes are listed
 by date.
 
+## 2026-12-28
+
+### New
+
+- **Status page of another Wijk** on the ETH Elite LoRa: *Status* in the Known Wijks card asks a Wijk or repeater for
+  its battery, uptime, airtime and the Wijks it hears, over LoRa. Programs can use `/wijk_page`, as in the UniversalMesh
+  firmware.
+
 ## 2026-12-27
 
 This day brings UniversalMesh v2 to the project. "ETH Elite LoRa" below is the `coordinator_eth_elite_lora` build.

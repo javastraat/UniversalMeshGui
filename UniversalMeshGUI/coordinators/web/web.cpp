@@ -277,7 +277,7 @@ R"rawliteral(
     <div id="wijk-empty" class="empty">No Wijks heard yet</div>
     <div style="overflow-x:auto">
     <table id="wijk-table" style="display:none;min-width:560px">
-      <thead><tr><th>Wijk</th><th>Role</th><th>Route</th><th>Clients</th><th>RSSI</th><th>Position</th><th style="text-align:right">Seen</th></tr></thead>
+      <thead><tr><th>Wijk</th><th>Role</th><th>Route</th><th>Clients</th><th>RSSI</th><th>Position</th><th style="text-align:right">Seen</th><th></th></tr></thead>
       <tbody id="wijk-body"></tbody>
     </table>
     </div>
@@ -559,8 +559,32 @@ R"rawliteral(
         return '<tr><td>'+dot+'<span style="color:#58a6ff;font-weight:bold">'+esc(w.name||w.mac)+'</span><div class="muted" style="font-size:0.82em">'+w.mac+'</div></td>'
           +'<td>'+(WIJK_ROLES[w.role]||'?')+band+'</td><td>'+route+'</td>'
           +'<td>'+(w.hops<=1?w.clients:'-')+'</td><td>'+(w.hops<=1&&w.rssi?w.rssi+' dBm':'-')+'</td><td>'+pos+'</td>'
-          +'<td style="text-align:right;white-space:nowrap">'+fmtUptime(w.age_s*1000)+' ago</td></tr>';
+          +'<td style="text-align:right;white-space:nowrap">'+fmtUptime(w.age_s*1000)+' ago</td>'
+          +'<td style="text-align:right">'+(d.pages?'<button class="btn btn-secondary" data-mac="'+esc(w.mac)+'" onclick="askWijkPage(this.dataset.mac)"'+(pageAsk_?' disabled':'')+'>'+(pageAsk_===w.mac?'waiting...':'Status')+'</button>':'')+'</td></tr>';
       }).join('');
+    }
+    // Status page of another Wijk: it is asked over LoRa, the answer takes some seconds
+    let pageAsk_='';
+    function markPageAsk(mac){
+      pageAsk_=mac;
+      document.querySelectorAll('#wijk-body button').forEach(b=>{ b.disabled=!!mac; b.textContent=b.dataset.mac===mac?'waiting...':'Status'; });
+    }
+    async function askWijkPage(mac){
+      if(pageAsk_) return;
+      markPageAsk(mac);
+      const name=wijkNames_[mac.toUpperCase()]||mac, url='/wijk_page';
+      let text='No answer. It can be out of range or off.';
+      try{
+        const d=await (await fetch(url,{method:'POST',body:new URLSearchParams({wijkMac:mac})})).json();
+        if(!d.ok) text='Not asked: '+(d.error||'try again')+'.';
+        else for(const t0=Date.now();Date.now()-t0<25000;){
+          await new Promise(r=>setTimeout(r,2000));
+          const a=await fetchJ(url+'?wijkMac='+encodeURIComponent(mac)).catch(()=>({}));
+          if(a.ok&&a.ageSec*1000<=Date.now()-t0){ text=a.text; break; }
+        }
+      }catch(e){ text='No answer from the coordinator.'; }
+      markPageAsk('');
+      infoModal(name,text);
     }
     async function refreshWijks(){
       if(!_stCache.has_wijks) return;
