@@ -10,6 +10,8 @@ by date.
 - **Status page of another Wijk** on the ETH Elite LoRa: *Status* in the Known Wijks card asks a Wijk or repeater for
   its battery, uptime, airtime and the Wijks it hears, over LoRa. Programs can use `/wijk_page`, as in the UniversalMesh
   firmware.
+- **Reboot and DFU for repeaters** on the ETH Elite LoRa: with the repeater's admin key in *Settings*, the Known Wijks
+  card can restart a repeater or put it into Bluetooth update mode. It asks first and shows the repeater's confirmation.
 
 ## 2026-12-27
 

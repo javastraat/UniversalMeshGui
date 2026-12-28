@@ -397,6 +397,7 @@ static struct { uint32_t tx, rx, airtimeMs, budgetMs; int16_t rssi; } _loraSnap 
 
 // Status pages: another Wijk (a repeater on a roof, for example) sends one when it is asked, over LoRa. The library
 // keeps the last few; the web server reads this copy. Asking also goes through loop(), like messages.
+// A repeater with our admin key also takes the commands reboot and dfu, and confirms them with such a page.
 struct WijkPage {
   uint8_t       wijk[6];
   unsigned long receivedMs;
@@ -404,7 +405,11 @@ struct WijkPage {
 };
 static WijkPage      _pages[4];
 static size_t        _pageCount = 0;
-static QueueHandle_t _pageQueue = nullptr;   // MAC of the Wijk to ask
+struct WijkRequest {
+  uint8_t wijk[6];
+  uint8_t op;                                // 0 = status page, else UM_ADMIN_OP_*
+};
+static QueueHandle_t _pageQueue = nullptr;   // of WijkRequest
 
 static void copyWijkPage(const uint8_t* wijk) {
   uint32_t ageMs = 0;
@@ -420,15 +425,17 @@ static void copyWijkPage(const uint8_t* wijk) {
 static void loopWijkPages() {
   static uint8_t  asked[6] = {};
   static uint32_t version = 0;
-  uint8_t wijk[6];
-  if (_pageQueue && xQueueReceive(_pageQueue, wijk, 0) == pdTRUE) {
-    umMacCopy(asked, wijk);
+  WijkRequest r;
+  if (_pageQueue && xQueueReceive(_pageQueue, &r, 0) == pdTRUE) {
+    umMacCopy(asked, r.wijk);
     // As with messages: only the router knows whether LoRa took it
     uint32_t before = mesh.wtwRouter().stats().forwardedToLoRa;
-    bool sent = mesh.requestWijkPage(wijk) && mesh.wtwRouter().stats().forwardedToLoRa != before;
+    bool sent = r.op ? mesh.sendWijkAdmin(r.wijk, r.op) == UniversalMesh::ADMIN_SENT : mesh.requestWijkPage(r.wijk);
+    sent = sent && mesh.wtwRouter().stats().forwardedToLoRa != before;
     char mac[18], line[80];
-    umMacToString(wijk, mac);
-    snprintf(line, sizeof(line), "[LORA] Status page of %s: %s", mac, sent ? "asked" : "request NOT SENT");
+    umMacToString(r.wijk, mac);
+    if (r.op) snprintf(line, sizeof(line), "[LORA] Command %s to %s: %s", umAdminOpName(r.op), mac, sent ? "sent" : "NOT SENT");
+    else      snprintf(line, sizeof(line), "[LORA] Status page of %s: %s", mac, sent ? "asked" : "request NOT SENT");
     Serial.println(line);
     addSerialLog(line);
   }
@@ -577,23 +584,32 @@ static void onMqttMessage(const char* topic, byte* payload, unsigned int length)
   addSerialLog(line);
 }
 
-// Queues a request for the status page of a Wijk. Returns nullptr when queued, otherwise why not.
-static const char* queueWijkPage(const char* wijk) {
+// Queues a request for the status page of a Wijk (op 0) or a command for a repeater (UM_ADMIN_OP_*).
+// Returns nullptr when queued, otherwise why not.
+static const char* queueWijkRequest(const char* wijk, uint8_t op) {
   static uint8_t       lastWijk[6] = {};   // only used by the web server's task
   static unsigned long lastMs = 0;
-  uint8_t mac[6];
-  if (!umParseMacString(wijk, mac)) return "invalid wijk";
-  if (!mesh.isLoRaExActive())       return "LoRa is off";
+  WijkRequest r = {};
+  r.op = op;
+  if (!umParseMacString(wijk, r.wijk)) return "invalid wijk";
+  if (op && !mesh.hasAdminKey())       return "no admin key set (Settings)";
+  if (op && time(nullptr) < (time_t)UM_ADMIN_MIN_TIME) return "clock not set yet (no NTP)";   // it is part of the signature
+  if (!mesh.isLoRaExActive())          return "LoRa is off";
   lockMeshData();
-  bool known = false;
-  for (size_t i = 0; i < _wijkSnapCount && !known; i++) known = umMacEqual(_wijkSnap[i].wijkMac, mac);
+  bool known = false, repeater = false;
+  for (size_t i = 0; i < _wijkSnapCount && !known; i++) {
+    known    = umMacEqual(_wijkSnap[i].wijkMac, r.wijk);
+    repeater = known && _wijkSnap[i].role == MESH_WTW_REPEATER;
+  }
   bool noAirtime = _loraSnap.budgetMs && _loraSnap.airtimeMs >= _loraSnap.budgetMs;
   unlockMeshData();
   if (!known)    return "unknown wijk";
+  if (op && !repeater) return "not a repeater";
   if (noAirtime) return "this hour's airtime is used up";
-  if (umMacEqual(lastWijk, mac) && millis() - lastMs < 10000) return "just asked, wait 10 seconds";   // it would not answer
-  if (!_pageQueue || xQueueSend(_pageQueue, mac, 0) != pdTRUE) return "busy, try again";
-  umMacCopy(lastWijk, mac);
+  if (!op && umMacEqual(lastWijk, r.wijk) && millis() - lastMs < 10000) return "just asked, wait 10 seconds";   // it would not answer
+  if (!_pageQueue || xQueueSend(_pageQueue, &r, 0) != pdTRUE) return "busy, try again";
+  if (op) return nullptr;
+  umMacCopy(lastWijk, r.wijk);
   lastMs = millis();
   return nullptr;
 }
@@ -601,11 +617,19 @@ static const char* queueWijkPage(const char* wijk) {
 // The same as in the UniversalMesh firmware, so that programs for one work with the other:
 // POST /wijk_page, form field wijkMac: ask for the page -> {"ok":true}. The answer takes some seconds.
 // GET /wijk_page?wijkMac=...: the last page received -> {"ok":true,"ageSec":4,"text":"..."}
+// POST /wijk_admin, form fields wijkMac and op (reboot or dfu): command for a repeater; it confirms with a page.
 static void setupWijkPageApi(AsyncWebServer& server) {
-  _pageQueue = xQueueCreate(1, 6);
-  server.on("/wijk_page", HTTP_POST, [](AsyncWebServerRequest *request) {
-    const char* error = queueWijkPage(request->arg("wijkMac").c_str());
+  _pageQueue = xQueueCreate(1, sizeof(WijkRequest));
+  static auto answer = [](AsyncWebServerRequest *request, const char* error) {
     request->send(200, "application/json", error ? String("{\"ok\":false,\"error\":\"") + error + "\"}" : String("{\"ok\":true}"));
+  };
+  server.on("/wijk_page", HTTP_POST, [](AsyncWebServerRequest *request) {
+    answer(request, queueWijkRequest(request->arg("wijkMac").c_str(), 0));
+  });
+  server.on("/wijk_admin", HTTP_POST, [](AsyncWebServerRequest *request) {
+    String op = request->arg("op");
+    uint8_t code = op == "reboot" ? UM_ADMIN_OP_REBOOT : op == "dfu" ? UM_ADMIN_OP_DFU_BLE : 0;
+    answer(request, code ? queueWijkRequest(request->arg("wijkMac").c_str(), code) : "unknown command");
   });
   server.on("/wijk_page", HTTP_GET, [](AsyncWebServerRequest *request) {
     JsonDocument doc;
@@ -656,6 +680,7 @@ static void setupWijkApi(AsyncWebServer& server) {
     doc["mqtt_on"] = !settings().standaloneCoordinator;
     doc["send"]    = true;   // this coordinator has /api/send
     doc["pages"]   = true;   // and /wijk_page
+    doc["admin"]   = mesh.hasAdminKey();   // /wijk_admin can be used
     JsonObject lora = doc["lora"].to<JsonObject>();
     lora["on"]     = settings().loraWtwEnabled;
     lora["active"] = mesh.isLoRaExActive();

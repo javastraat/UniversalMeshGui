@@ -540,6 +540,7 @@ R"rawliteral(
     const WIJK_ROLES={0:'-',1:'Coordinator',2:'WTW Gateway',3:'WTW Repeater'};
     let wijkNames_={};
     function renderWijks(d){
+      wijkData_=d;
       const list=d.wijks||[];
       wijkNames_={};
       if(d.mac&&d.name) wijkNames_[d.mac.toUpperCase()]=d.name;
@@ -560,30 +561,34 @@ R"rawliteral(
           +'<td>'+(WIJK_ROLES[w.role]||'?')+band+'</td><td>'+route+'</td>'
           +'<td>'+(w.hops<=1?w.clients:'-')+'</td><td>'+(w.hops<=1&&w.rssi?w.rssi+' dBm':'-')+'</td><td>'+pos+'</td>'
           +'<td style="text-align:right;white-space:nowrap">'+fmtUptime(w.age_s*1000)+' ago</td>'
-          +'<td style="text-align:right">'+(d.pages?'<button class="btn btn-secondary" data-mac="'+esc(w.mac)+'" onclick="askWijkPage(this.dataset.mac)"'+(pageAsk_?' disabled':'')+'>'+(pageAsk_===w.mac?'waiting...':'Status')+'</button>':'')+'</td></tr>';
+          +'<td style="text-align:right;white-space:nowrap">'+(d.pages?wijkButton(w,'','Status'):'')+(d.admin&&w.role===3?wijkButton(w,'reboot','Reboot')+wijkButton(w,'dfu','DFU'):'')+'</td></tr>';
       }).join('');
     }
-    // Status page of another Wijk: it is asked over LoRa, the answer takes some seconds
-    let pageAsk_='';
-    function markPageAsk(mac){
-      pageAsk_=mac;
-      document.querySelectorAll('#wijk-body button').forEach(b=>{ b.disabled=!!mac; b.textContent=b.dataset.mac===mac?'waiting...':'Status'; });
-    }
-    async function askWijkPage(mac){
-      if(pageAsk_) return;
-      markPageAsk(mac);
-      const name=wijkNames_[mac.toUpperCase()]||mac, url='/wijk_page';
-      let text='No answer. It can be out of range or off.';
+    // Status page of another Wijk, or a command for a repeater (op reboot or dfu). Both go over LoRa and are answered
+    // with a page, which takes some seconds.
+    let wijkAsk_='', wijkData_=null;
+    const wijkButton=(w,op,label)=>'<button class="btn btn-secondary" style="margin-left:6px" data-mac="'+esc(w.mac)+'" data-op="'+op+'" onclick="askWijk(this.dataset.mac,this.dataset.op)"'
+      +(wijkAsk_?' disabled':'')+'>'+(wijkAsk_===w.mac+op?'waiting...':label)+'</button>';
+    function markWijkAsk(id){ wijkAsk_=id; renderWijks(wijkData_); }
+    async function askWijk(mac,op){
+      if(wijkAsk_) return;
+      const name=wijkNames_[mac.toUpperCase()]||mac;
+      if(op==='reboot'&&!await confirmModal('Reboot '+name+'?','It does not relay while it restarts.','Reboot',true)) return;
+      if(op==='dfu'&&!await confirmModal('Put '+name+' into Bluetooth update mode?',
+        'It stops relaying and waits for a firmware update over Bluetooth, from anyone nearby, until someone updates it or it is power-cycled.\n\nOnly do this with the DFU app ready nearby.','Start DFU',true)) return;
+      markWijkAsk(mac+op);
+      let text=op?'No confirmation. It can be out of range, off, or have another admin key.\n\nThe command can still have arrived: check with Status.':'No answer. It can be out of range or off.';
       try{
-        const d=await (await fetch(url,{method:'POST',body:new URLSearchParams({wijkMac:mac})})).json();
-        if(!d.ok) text='Not asked: '+(d.error||'try again')+'.';
+        const d=await (await fetch(op?'/wijk_admin':'/wijk_page',{method:'POST',body:new URLSearchParams(op?{wijkMac:mac,op}:{wijkMac:mac})})).json();
+        if(!d.ok) text=(op?'Not sent: ':'Not asked: ')+(d.error||'try again')+'.';
         else for(const t0=Date.now();Date.now()-t0<25000;){
           await new Promise(r=>setTimeout(r,2000));
-          const a=await fetchJ(url+'?wijkMac='+encodeURIComponent(mac)).catch(()=>({}));
-          if(a.ok&&a.ageSec*1000<=Date.now()-t0){ text=a.text; break; }
+          const a=await fetchJ('/wijk_page?wijkMac='+encodeURIComponent(mac)).catch(()=>({}));
+          // An earlier status page is not a confirmation
+          if(a.ok&&a.ageSec*1000<=Date.now()-t0&&(!op||a.text.includes(op+' accepted'))){ text=a.text; break; }
         }
       }catch(e){ text='No answer from the coordinator.'; }
-      markPageAsk('');
+      markWijkAsk('');
       infoModal(name,text);
     }
     async function refreshWijks(){

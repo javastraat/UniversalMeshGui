@@ -118,7 +118,8 @@ static bool saveSettings(const UMNodeConfig& cfg) {
   // save() does not report a full or failing flash, so read back what would lock us out
   const UMNodeConfig& c = check.data();
   bool ok = !strcmp(c.wifiSsid, cfg.wifiSsid) && !strcmp(c.wifiPass, cfg.wifiPass) &&
-            !strcmp(c.mqttBroker, cfg.mqttBroker) && !strcmp(c.mqttPass, cfg.mqttPass) && !strcmp(c.nodeName, cfg.nodeName);
+            !strcmp(c.mqttBroker, cfg.mqttBroker) && !strcmp(c.mqttPass, cfg.mqttPass) && !strcmp(c.nodeName, cfg.nodeName) &&
+            !strcmp(c.adminKey, cfg.adminKey);
   for (int i = UM_WIJK_CHANNEL_SLOT; i < UM_MAX_CHANNELS; i++) {
     ok = ok && c.channels[i].enabled == cfg.channels[i].enabled && !strcmp(c.channels[i].channelId, cfg.channels[i].channelId) &&
          !strcmp(c.channels[i].salt, cfg.channels[i].salt) && !strcmp(c.channels[i].key, cfg.channels[i].key);
@@ -433,6 +434,8 @@ static const char* applySettings(JsonObjectConst json, UMNodeConfig& cfg) {
   JsonObjectConst lora = json["lora"];
   takeBool(lora["on"], cfg.loraWtwEnabled);
   takeBool(lora["roaming"], cfg.allowRoaming);
+  if (!takeText(lora["adminKey"], cfg.adminKey, sizeof(cfg.adminKey)) || (cfg.adminKey[0] && strlen(cfg.adminKey) < 6))
+    return "The admin key must be 6 to 32 characters";   // what a repeater accepts
   if (!lora["hops"].isNull()) {
     int hops = lora["hops"] | 0;
     if (hops < 1 || hops > 7) return "Hops must be 1 to 7";
@@ -475,6 +478,7 @@ static void sendSettings(AsyncWebServerRequest* request) {
   lora["on"]      = _cfg.loraWtwEnabled;
   lora["hops"]    = _cfg.maxLoRaHops;
   lora["roaming"] = _cfg.allowRoaming;
+  lora["hasAdminKey"] = _cfg.adminKey[0] != '\0';
   doc["cluster"]["on"]   = _cfg.clusterMode;
   doc["cluster"]["name"] = _cfg.clusterName;
   JsonArray channels = doc["channels"].to<JsonArray>();
@@ -584,6 +588,8 @@ R"rawliteral(
       <label class="check"><input type="checkbox" id="lora-roaming"> Pass on data of visiting sensors to their own Wijk</label>
       <label class="check"><input type="checkbox" id="cluster-on"> Cluster: work together with other coordinators in this building over ESP-NOW</label>
       <label class="field">Cluster name (the same on all of them)<input class="sel" id="cluster-name" maxlength="15"></label>
+      <div class="secret" id="admin-key" data-label="Repeater admin key (6 to 32 characters)" data-max="32"></div>
+      <p class="sub">With the same key as on your repeater, the dashboard can restart it or start its Bluetooth update.</p>
     </div>
   </div>
   <div class="grid" id="channels"></div>
@@ -650,7 +656,7 @@ function show(d){
   $('mqtt-on').checked=d.mqtt.on; $('mqtt-host').value=d.mqtt.host; $('mqtt-port').value=d.mqtt.port; $('mqtt-user').value=d.mqtt.user;
   secret($('mqtt-password'),d.mqtt.hasPassword);
   $('channels').replaceChildren(...d.channels.map(channelCard)); mqttChannels(); $('mqtt-slot').value=d.mqtt.slot;
-  $('lora-on').checked=d.lora.on; $('lora-hops').value=d.lora.hops; $('lora-roaming').checked=d.lora.roaming;
+  $('lora-on').checked=d.lora.on; $('lora-hops').value=d.lora.hops; $('lora-roaming').checked=d.lora.roaming; secret($('admin-key'),d.lora.hasAdminKey);
   $('cluster-on').checked=d.cluster.on; $('cluster-name').value=d.cluster.name;
   $('login-user').value=d.login.user; $('login-open').checked=d.login.openView;
   const n=$('note'); n.style.display='';
@@ -681,7 +687,7 @@ $('form').onsubmit=async e=>{
   try{ body={name:$('name').value.trim(),lat:number('lat','Latitude'),lon:number('lon','Longitude'),
     wifi:{ssid:$('wifi-ssid').value,password:$('wifi-password').get()},
     mqtt:{on:$('mqtt-on').checked,host:$('mqtt-host').value.trim(),port:number('mqtt-port','MQTT port'),user:$('mqtt-user').value,password:$('mqtt-password').get(),slot:Number($('mqtt-slot').value)},
-    lora:{on:$('lora-on').checked,hops:number('lora-hops','Most hops'),roaming:$('lora-roaming').checked},
+    lora:{on:$('lora-on').checked,hops:number('lora-hops','Most hops'),roaming:$('lora-roaming').checked,adminKey:$('admin-key').get()},
     cluster:{on:$('cluster-on').checked,name:$('cluster-name').value.trim()},
     channels:[...$('channels').children].map(c=>c.get())};
   }catch(x){ infoModal('Not saved',x.message); return; }
