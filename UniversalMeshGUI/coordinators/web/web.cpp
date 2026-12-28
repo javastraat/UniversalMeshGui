@@ -567,7 +567,7 @@ R"rawliteral(
     // Status page of another Wijk, or a command for a repeater (op reboot or dfu). Both go over LoRa and are answered
     // with a page, which takes some seconds.
     let wijkAsk_='', wijkData_=null;
-    const wijkButton=(w,op,label)=>'<button class="btn btn-secondary" style="margin-left:6px" data-mac="'+esc(w.mac)+'" data-op="'+op+'" onclick="askWijk(this.dataset.mac,this.dataset.op)"'
+    const wijkButton=(w,op,label)=>'<button class="btn btn-secondary" style="margin:0 0 0 4px;padding:5px 8px;font-size:0.82em" data-mac="'+esc(w.mac)+'" data-op="'+op+'" onclick="askWijk(this.dataset.mac,this.dataset.op)"'
       +(wijkAsk_?' disabled':'')+'>'+(wijkAsk_===w.mac+op?'waiting...':label)+'</button>';
     function markWijkAsk(id){ wijkAsk_=id; renderWijks(wijkData_); }
     async function askWijk(mac,op){
